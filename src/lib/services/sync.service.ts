@@ -18,15 +18,19 @@ import { apiClient } from "@/lib/api-client";
 export interface SyncPushItem {
   /** ID record di perangkat (uuid v4 yang dibuat lokal saat offline). */
   localRecordId: string;
-  /** Jenis entitas, mis. `VITAL_SIGN`, `ENCOUNTER`, `MCU_CYCLE`. */
+  /** Jenis entitas backend (`VITAL_SIGN`, `SOAP_NOTE`, `CLINICAL_ENCOUNTER`, `PHARMACY_DISPENSE`, `FTW_ASSESSMENT`, `PATIENT`). */
   entityType: string;
   /** Isi record yang akan diterapkan backend. */
   payload: Record<string, unknown>;
+  /** Waktu perekaman lokal di perangkat edge (ISO-8601). */
+  localRecordedAt?: string;
 }
 
 export interface SyncPushResultItem {
   localRecordId?: string;
   status?: string;
+  conflictCode?: string;
+  slaIncidentRecorded?: boolean;
   message?: string;
   reason?: string;
 }
@@ -51,6 +55,8 @@ export interface SyncPullResponse {
 export interface SyncConflict {
   id: string;
   status?: string;
+  conflict_code?: string | null;
+  slaIncidentRecorded?: boolean;
   local_payload?: unknown;
   server_payload?: unknown;
   synced_at?: string;

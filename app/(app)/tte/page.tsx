@@ -13,7 +13,8 @@
  * mengiringi penerbitan dokumen.
  */
 
-import { Can } from "@/components/can";
+import { Can, useCan } from "@/components/can";
+import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { Card, CardContent } from "@/shared/components/design-system/card";
 import { Badge } from "@/shared/components/design-system/badge";
@@ -26,11 +27,12 @@ import { ErrorState } from "@/shared/components/design-system/error-state";
 import { Skeleton } from "@/shared/components/design-system/skeleton";
 import { formatDate } from "@/lib/format";
 import {
+  NOTIFICATION_CHANNELS,
   notificationService,
   type BackendNotification,
   type BackendNotificationTemplate,
 } from "@/lib/services/notification.service";
-import { Bell, Plus, RefreshCw, Send, Mail, MessageSquare } from "lucide-react";
+import { Bell, Plus, RefreshCw, Send, Mail, MessageSquare, PenLine, ArrowRight } from "lucide-react";
 
 const STATUS_VARIANT: Record<string, "success" | "danger" | "warning" | "default" | "info"> = {
   QUEUED: "warning",
@@ -46,8 +48,8 @@ const STATUS_LABEL: Record<string, string> = {
   READ: "Dibaca",
 };
 
-/** Channel notifikasi yang didukung backend (NotificationChannel). */
-const CHANNELS = ["EMAIL", "SMS", "IN_APP", "WHATSAPP"];
+/** Channel notifikasi yang didukung backend (Prisma enum NotificationChannel). */
+const CHANNELS = [...NOTIFICATION_CHANNELS];
 
 const EMPTY_TEMPLATE = {
   code: "",
@@ -57,6 +59,8 @@ const EMPTY_TEMPLATE = {
 };
 
 export default function TteMonitoringPage() {
+  const can = useCan();
+  const canManageTemplates = can("system-config.manage");
   const [notifications, setNotifications] = useState<BackendNotification[]>([]);
   const [templates, setTemplates] = useState<BackendNotificationTemplate[]>([]);
   const [loading, setLoading] = useState(true);
@@ -75,11 +79,11 @@ export default function TteMonitoringPage() {
     try {
       const [notifs, tpls] = await Promise.allSettled([
         notificationService.getAll(),
-        notificationService.getTemplates(),
+        canManageTemplates
+          ? notificationService.getTemplates()
+          : Promise.resolve([] as BackendNotificationTemplate[]),
       ]);
       setNotifications(notifs.status === "fulfilled" ? notifs.value : []);
-      // Template khusus SYSTEM_ADMIN: kegagalan di sini berarti role tanpa
-      // izin, bukan halaman mati — notifikasi tetap tampil.
       setTemplates(tpls.status === "fulfilled" ? tpls.value : []);
       if (notifs.status === "rejected") {
         setError(
@@ -91,7 +95,7 @@ export default function TteMonitoringPage() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [canManageTemplates]);
 
   useEffect(() => {
     // Defer agar setState tidak dipanggil sinkron di dalam effect
@@ -162,12 +166,32 @@ export default function TteMonitoringPage() {
     <div className="space-y-4">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
-          <h1 className="text-2xl font-semibold text-foreground">Monitoring Notifikasi</h1>
+          <h1 className="text-2xl font-semibold text-foreground">
+            Monitoring TTE &amp; Notifikasi
+          </h1>
           <p className="text-sm text-muted-foreground">
-            Notifikasi pengingat MCU, template pesan, dan eskalasi otomatis
+            Notifikasi pengingat MCU, template pesan, eskalasi otomatis, serta pintasan ke
+            pelacakan tanda tangan elektronik (PSrE / TTE Internal).
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
+          <Can action="documents.request-signature">
+            <Link href="/signatures">
+              <Button variant="outline">
+                <PenLine className="size-4" />
+                Lacak TTE
+                <ArrowRight className="size-3.5" />
+              </Button>
+            </Link>
+          </Can>
+          <Can action="system-config.manage">
+            <Link href="/notifications-admin">
+              <Button variant="outline">
+                <Bell className="size-4" />
+                Admin Notifikasi
+              </Button>
+            </Link>
+          </Can>
           <Button variant="outline" onClick={load} disabled={loading}>
             <RefreshCw className={`size-4 ${loading ? "animate-spin" : ""}`} />
             Muat Ulang

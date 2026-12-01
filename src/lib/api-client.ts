@@ -126,6 +126,25 @@ function toMessage(body: BackendEnvelope<unknown> | Record<string, unknown>, sta
   return `Request failed with status ${status}`;
 }
 
+const AUTH_NO_REFRESH_PATHS = [
+  "/auth/login",
+  "/auth/mfa/verify",
+  "/auth/mfa/setup",
+  "/auth/mfa/enable",
+  "/auth/refresh",
+];
+
+export interface ApiRequestOptions {
+  /** Lewati refresh otomatis dan redirect ke /login saat 401 (mis. step-up auth TTE). */
+  skipAuthRedirect?: boolean;
+  /** Header tambahan per request (mis. X-API-Key untuk Turnstile Gateway). */
+  headers?: Record<string, string>;
+}
+
+function isAuthNoRefreshPath(path: string): boolean {
+  return AUTH_NO_REFRESH_PATHS.some((prefix) => path === prefix || path.startsWith(`${prefix}?`));
+}
+
 async function refreshAccessToken(): Promise<string | null> {
   const refreshToken = getRefreshToken();
   if (!refreshToken) return null;
@@ -137,18 +156,28 @@ async function refreshAccessToken(): Promise<string | null> {
       body: JSON.stringify({ refreshToken }),
     });
     if (!res.ok) return null;
-    const body = (await res.json()) as BackendEnvelope<{ accessToken: string }>;
-    const accessToken = body?.data?.accessToken ?? (body as unknown as { accessToken?: string })?.accessToken;
+    const body = (await res.json()) as BackendEnvelope<{
+      accessToken: string;
+      refreshToken?: string;
+    }>;
+    const payload = (body?.data ?? body) as { accessToken?: string; refreshToken?: string };
+    const accessToken = payload?.accessToken;
     if (!accessToken) return null;
     setToken(accessToken);
+    if (payload?.refreshToken) setRefreshToken(payload.refreshToken);
     return accessToken;
   } catch {
     return null;
   }
 }
 
-async function request<T>(path: string, options: RequestInit = {}, allowRefresh = true): Promise<T> {
-  return (await requestFull<T>(path, options, allowRefresh)).data;
+async function request<T>(
+  path: string,
+  options: RequestInit = {},
+  allowRefresh = true,
+  apiOptions: ApiRequestOptions = {}
+): Promise<T> {
+  return (await requestFull<T>(path, options, allowRefresh, apiOptions)).data;
 }
 
 /**
@@ -158,19 +187,24 @@ async function request<T>(path: string, options: RequestInit = {}, allowRefresh 
 async function requestFull<T>(
   path: string,
   options: RequestInit = {},
-  allowRefresh = true
+  allowRefresh = true,
+  apiOptions: ApiRequestOptions = {}
 ): Promise<ApiResult<T>> {
   // Konfigurasi invalid -> tolak sebelum fetch (tidak ada fallback diam-diam).
   const url = `${requireBaseUrl()}${path}`;
+  const isFormData = typeof FormData !== "undefined" && options.body instanceof FormData;
   const headers: Record<string, string> = {
-    "Content-Type": "application/json",
+    ...(isFormData ? {} : { "Content-Type": "application/json" }),
     Accept: "application/json",
     "X-Trace-Id": newTraceId(),
     ...((options.headers as Record<string, string>) ?? {}),
+    ...(apiOptions.headers ?? {}),
   };
 
   const token = getToken();
-  if (token) headers["Authorization"] = `Bearer ${token}`;
+  if (token && !headers["Authorization"] && !headers["X-API-Key"]) {
+    headers["Authorization"] = `Bearer ${token}`;
+  }
 
   let res: Response;
   try {
@@ -180,19 +214,23 @@ async function requestFull<T>(
     throw new ApiError(0, mapApiError(0).message);
   }
 
+  const skipAuthFlow =
+    Boolean(apiOptions.skipAuthRedirect) ||
+    isAuthNoRefreshPath(path) ||
+    path === "/signatures/request";
+
   // Token kedaluwarsa -> coba refresh sekali lalu ulangi request
-  if (res.status === 401 && allowRefresh && !path.startsWith("/auth/")) {
+  if (res.status === 401 && allowRefresh && !skipAuthFlow) {
     const refreshed = await refreshAccessToken();
     if (refreshed) {
-      return requestFull<T>(path, options, false);
+      return requestFull<T>(path, options, false, apiOptions);
     }
   }
 
   // Sesi berakhir pada request terautentikasi -> bersihkan & arahkan ke login.
-  // Endpoint /auth/* (login, MFA) dikecualikan: 401 di sana berarti kredensial
-  // salah, sehingga error harus mengalir normal ke form — bukan reload halaman
-  // yang menghapus pesan error dan mereset penghitung percobaan.
-  if (res.status === 401 && !path.startsWith("/auth/")) {
+  // Endpoint /auth/login, /auth/mfa/verify, /auth/refresh, dan /signatures/request
+  // (step-up re-auth INTERNAL_PIN) dikecualikan agar 401 mengalir normal ke form.
+  if (res.status === 401 && !skipAuthFlow) {
     clearToken();
     if (typeof window !== "undefined") {
       // URL absolut: aturan Next melarang tujuan relatif via location.href, dan
@@ -226,16 +264,87 @@ async function requestFull<T>(
   return { data: body as unknown as T };
 }
 
+/** Mengunduh berkas biner (StreamableFile ExcelJS, PDF, dll.) dengan Bearer token. */
+async function requestBlob(
+  path: string,
+  allowRefresh = true
+): Promise<{ blob: Blob; filename: string | null; contentType: string | null }> {
+  const url = `${requireBaseUrl()}${path}`;
+  const headers: Record<string, string> = {
+    Accept: "*/*",
+    "X-Trace-Id": newTraceId(),
+  };
+  const token = getToken();
+  if (token) headers["Authorization"] = `Bearer ${token}`;
+
+  let res: Response;
+  try {
+    res = await fetch(url, { method: "GET", headers });
+  } catch {
+    throw new ApiError(0, mapApiError(0).message);
+  }
+
+  if (res.status === 401 && allowRefresh) {
+    const refreshed = await refreshAccessToken();
+    if (refreshed) return requestBlob(path, false);
+  }
+
+  if (res.status === 401) {
+    clearToken();
+    if (typeof window !== "undefined") {
+      window.location.href = new URL("/login", window.location.origin).href;
+    }
+    throw new ApiError(401, mapApiError(401).message);
+  }
+
+  if (!res.ok) {
+    const body = (await res.json().catch(() => ({}))) as BackendEnvelope<unknown> &
+      Record<string, unknown>;
+    const raw = toMessage(body, res.status);
+    const message = /^Request failed with status \d+$/.test(raw)
+      ? mapApiError(res.status).message
+      : raw;
+    throw new ApiError(res.status, message, body?.fieldErrors);
+  }
+
+  const disposition = res.headers.get("content-disposition") ?? "";
+  const match = disposition.match(/filename\*?=(?:UTF-8''|")?([^";\n]+)"?/i);
+  const filename = match?.[1] ? decodeURIComponent(match[1].replace(/"/g, "")) : null;
+  const blob = await res.blob();
+  return { blob, filename, contentType: res.headers.get("content-type") };
+}
+
 export const apiClient = {
-  get: <T>(path: string) => request<T>(path),
-  getPaged: <T>(path: string) => requestFull<T>(path),
-  post: <T>(path: string, body?: unknown) =>
-    request<T>(path, { method: "POST", body: body === undefined ? undefined : JSON.stringify(body) }),
-  put: <T>(path: string, body?: unknown) =>
-    request<T>(path, { method: "PUT", body: body === undefined ? undefined : JSON.stringify(body) }),
-  patch: <T>(path: string, body?: unknown) =>
-    request<T>(path, { method: "PATCH", body: body === undefined ? undefined : JSON.stringify(body) }),
-  delete: <T>(path: string) => request<T>(path, { method: "DELETE" }),
+  get: <T>(path: string, apiOptions?: ApiRequestOptions) =>
+    request<T>(path, {}, true, apiOptions),
+  getPaged: <T>(path: string, apiOptions?: ApiRequestOptions) =>
+    requestFull<T>(path, {}, true, apiOptions),
+  getBlob: (path: string) => requestBlob(path),
+  post: <T>(path: string, body?: unknown, apiOptions?: ApiRequestOptions) =>
+    request<T>(
+      path,
+      { method: "POST", body: body === undefined ? undefined : JSON.stringify(body) },
+      true,
+      apiOptions
+    ),
+  postForm: <T>(path: string, formData: FormData, apiOptions?: ApiRequestOptions) =>
+    request<T>(path, { method: "POST", body: formData }, true, apiOptions),
+  put: <T>(path: string, body?: unknown, apiOptions?: ApiRequestOptions) =>
+    request<T>(
+      path,
+      { method: "PUT", body: body === undefined ? undefined : JSON.stringify(body) },
+      true,
+      apiOptions
+    ),
+  patch: <T>(path: string, body?: unknown, apiOptions?: ApiRequestOptions) =>
+    request<T>(
+      path,
+      { method: "PATCH", body: body === undefined ? undefined : JSON.stringify(body) },
+      true,
+      apiOptions
+    ),
+  delete: <T>(path: string, apiOptions?: ApiRequestOptions) =>
+    request<T>(path, { method: "DELETE" }, true, apiOptions),
 };
 
 export {

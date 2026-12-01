@@ -2,7 +2,6 @@
 
 import { Can } from "@/components/can";
 import { useCallback, useEffect, useState } from "react";
-import { apiUrl } from "@/lib/env";
 import { useStore } from "@/lib/store";
 import { Card } from "@/shared/components/design-system/card";
 import { Badge } from "@/shared/components/design-system/badge";
@@ -16,6 +15,7 @@ import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/shared/components/de
 import { formatDate } from "@/lib/format";
 import {
   diagnosticService,
+  extractLabResultsFromOrders,
   type BackendLabOrder,
   type BackendLabResult,
   type BackendRadiologyOrder,
@@ -82,20 +82,19 @@ export function LegacyLabPage() {
 
     // Sumber diambil terpisah (allSettled) supaya 403 pada satu sumber —
     // misalnya radiologi untuk LAB_ANALYST — tidak memblokir tab laboratorium.
-    const [labOrd, labRes, radOrd] = await Promise.allSettled([
-      diagnosticService.listLabOrders(),
-      diagnosticService.listLabOrderResults(),
-      diagnosticService.listRadiologyOrders(),
+    const [labOrd, radOrd] = await Promise.allSettled([
+      diagnosticService.listLabOrders({ page: 1, limit: 100 }),
+      diagnosticService.listRadiologyOrders({ page: 1, limit: 100 }),
     ]);
 
     // Laboratorium adalah sumber utama halaman ini.
-    if (labOrd.status === "rejected" && labRes.status === "rejected") {
-      setError(toMessage(labOrd.reason, toMessage(labRes.reason, "Gagal memuat data laboratory.")));
+    if (labOrd.status === "rejected") {
+      setError(toMessage(labOrd.reason, "Gagal memuat data laboratory."));
       setLoading(false);
       return;
     }
-    if (labOrd.status === "fulfilled") setLabOrders(labOrd.value);
-    if (labRes.status === "fulfilled") setLabResults(labRes.value);
+    setLabOrders(labOrd.value);
+    setLabResults(extractLabResultsFromOrders(labOrd.value));
 
     // Radiologi bersifat opsional per-role: kegagalan ditampilkan terpisah.
     if (radOrd.status === "rejected") {
@@ -106,21 +105,9 @@ export function LegacyLabPage() {
       setRadResults([]);
     } else {
       setRadOrders(radOrd.value);
-      const results: BackendRadiologyResult[] = [];
-      for (const o of radOrd.value) {
-        if (o.status !== "COMPLETED") continue;
-        try {
-          const r = await fetch(apiUrl(`/diagnostic/radiology-orders/${o.id}`), {
-            headers: { Authorization: `Bearer ${localStorage.getItem("kodein_token") ?? ""}` },
-          });
-          if (r.ok) {
-            const data = await r.json();
-            if (data.radiology_result) results.push(data.radiology_result);
-          }
-        } catch {
-          // satu order gagal dibaca tidak boleh menggagalkan seluruh daftar
-        }
-      }
+      const results: BackendRadiologyResult[] = radOrd.value
+        .map((o) => o.result ?? o.radiology_result)
+        .filter((r): r is BackendRadiologyResult => Boolean(r));
       setRadResults(results);
     }
 

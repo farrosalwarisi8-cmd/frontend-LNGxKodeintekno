@@ -20,6 +20,7 @@ import {
   type BackendDocument,
   type RenderPdfResult,
   type SignatureRequest,
+  type SignatureStepUpOptions,
 } from "@/lib/services/document.service";
 import {
   encounterService,
@@ -35,6 +36,7 @@ import {
   XCircle,
   RefreshCw,
   WifiOff,
+  Ban,
 } from "lucide-react";
 import { useSignaturePolling } from "@/features/tte/hooks/use-signature-polling";
 import { SignatureStatusBadge } from "@/features/tte/components/signature-status-badge";
@@ -54,6 +56,9 @@ interface DocumentRecord {
   createdAt: string;
   renderResult?: RenderPdfResult;
   signature?: SignatureRequest;
+  allSignatures?: SignatureRequest[];
+  versionNo?: number;
+  qrRevoked?: boolean;
 }
 
 /** Jenis dokumen yang dirender dari encounter klinis, bukan siklus MCU. */
@@ -65,39 +70,52 @@ function isEncounterDocType(type: string): boolean {
 
 /**
  * Petakan row `GET /documents` (backend) ke tipe tampilan halaman ini.
- * - `signature` : signature request terakhir pada dokumen (bila ada).
- * - `renderResult` hanya menandai PDF sudah tersedia; token QR mentah tidak
- *   dikembalikan `GET /documents` (hanya `token_hash`) sehingga tautan
- *   verifikasi baru tersedia untuk dokumen yang dirender pada sesi ini.
  */
 function mapBackendDocument(doc: BackendDocument): DocumentRecord {
-  const sig = doc.signature_reqs?.[doc.signature_reqs.length - 1];
+  const mappedSigs: SignatureRequest[] = (doc.signature_reqs ?? []).map((sig) => ({
+    id: sig.id ?? "",
+    document_id: doc.id,
+    status: sig.status ?? "",
+    signature_type: sig.signature_type,
+    provider_code: sig.provider_code ?? undefined,
+    certificate_serial:
+      sig.evidence?.certificate_serial ?? sig.certificate_serial ?? null,
+    signed_at: sig.completed_at ?? null,
+    requested_at: sig.requested_at ?? undefined,
+    isCertifiedPsre:
+      sig.signature_type === "CERTIFIED_PSRE"
+        ? true
+        : sig.signature_type === "INTERNAL_PIN"
+          ? false
+          : undefined,
+  }));
+  // Prioritaskan CERTIFIED_PSRE SIGNED jika ada, else signature terakhir
+  const preferredSig =
+    mappedSigs.find(
+      (s) => s.signature_type === "CERTIFIED_PSRE" && s.status === "SIGNED"
+    ) ?? mappedSigs[mappedSigs.length - 1];
+  const latestVersion = doc.versions?.[0];
+  const objectKey = latestVersion?.object_key ?? doc.object_key;
+  const sha256Hash = latestVersion?.sha256_hash ?? doc.sha256_hash ?? undefined;
   return {
     id: doc.id,
     documentType: doc.document_type ?? "DOCUMENT",
-    referenceId: "",
+    referenceId: doc.source_id ?? "",
     title: doc.title ?? "Dokumen",
     createdAt: doc.created_at ?? "",
-    renderResult: doc.object_key
+    versionNo: latestVersion?.version_no,
+    qrRevoked: doc.qr_token?.revoked,
+    renderResult: objectKey
       ? {
           documentId: doc.id,
           title: doc.title ?? "",
           status: doc.status,
-          objectKey: doc.object_key,
+          objectKey,
+          sha256Hash,
         }
       : undefined,
-    signature: sig
-      ? {
-          id: sig.id ?? "",
-          document_id: doc.id,
-          // Status kosong TIDAK diisi "PENDING": backend belum mengirim status,
-          // sehingga UI menampilkan fallback "tidak dikenali" (bukan status palsu).
-          status: sig.status ?? "",
-          signature_type: sig.signature_type,
-          provider_code: sig.provider_code ?? undefined,
-          signed_at: sig.completed_at ?? null,
-        }
-      : undefined,
+    signature: preferredSig,
+    allSignatures: mappedSigs,
   };
 }
 
@@ -112,6 +130,10 @@ export default function DocumentsPage() {
   const [requestError, setRequestError] = useState<string | null>(null);
   const [retryTarget, setRetryTarget] = useState<DocumentRecord | null>(null);
   const [retryError, setRetryError] = useState<string | null>(null);
+  const [revokeTarget, setRevokeTarget] = useState<DocumentRecord | null>(null);
+  const [revokeReason, setRevokeReason] = useState("");
+  const [revokeBusy, setRevokeBusy] = useState(false);
+  const [revokeError, setRevokeError] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [retryRelation, setRetryRelation] = useState<{ oldId: string; newId: string } | null>(null);
   const statusRegionRef = useRef<HTMLDivElement | null>(null);
@@ -261,6 +283,15 @@ export default function DocumentsPage() {
   const openRequestDialog = (doc: DocumentRecord) => {
     setRequestError(null);
     setStatusMessage(null);
+    const sigs = doc.allSignatures ?? (doc.signature ? [doc.signature] : []);
+    const hasCertifiedPsre = sigs.some(
+      (s) =>
+        s.signature_type === "CERTIFIED_PSRE" &&
+        (s.status === "SIGNED" || s.status === "PROCESSING")
+    );
+    const hasInternalSigned = sigs.some(
+      (s) => s.signature_type === "INTERNAL_PIN" && s.status === "SIGNED"
+    );
     setRequestTarget({
       recordId: doc.id,
       id: doc.renderResult?.documentId ?? doc.id,
@@ -273,25 +304,53 @@ export default function DocumentsPage() {
       signerName: null,
       signerEmail: null,
       providerCode: doc.signature?.provider_code,
+      hasCertifiedPsre,
+      hasInternalSigned,
     });
   };
 
   /** Satu klik = satu POST /signatures/request (dijaga in-flight ref + disabled). */
-  const handleRequestSignature = async (signatureType: BackendSignatureType) => {
+  const handleRequestSignature = async (
+    signatureType: BackendSignatureType,
+    stepUp?: SignatureStepUpOptions
+  ) => {
     if (!requestTarget || requestInFlightRef.current) return;
     requestInFlightRef.current = true;
     setRequestBusy(true);
     setRequestError(null);
     try {
-      const sig = await documentService.requestSignature(requestTarget.id, signatureType);
-      setDocuments((prev) =>
-        prev.map((d) => (d.id === requestTarget.recordId ? { ...d, signature: sig } : d))
+      const sig = await documentService.requestSignature(
+        requestTarget.id,
+        signatureType,
+        undefined,
+        stepUp
       );
       setRequestTarget(null);
-      setStatusMessage(TTE_MESSAGES.requestSubmitted);
+      if (sig.status === "SIGNED" && signatureType === "INTERNAL_PIN") {
+        setStatusMessage(
+          "Dokumen berhasil ditandatangani dengan TTE Internal Sementara (Non-PSrE). Anda masih dapat meningkatkannya ke PSrE Tersertifikasi kapan saja."
+        );
+      } else {
+        setStatusMessage(TTE_MESSAGES.requestSubmitted);
+      }
+      await loadDocuments();
       statusRegionRef.current?.focus();
     } catch (e) {
-      setRequestError(formatErrorMessage(e));
+      const status =
+        e && typeof e === "object" && "status" in e
+          ? Number((e as { status?: unknown }).status)
+          : 0;
+      if (status === 503 && signatureType === "CERTIFIED_PSRE") {
+        setRequestError(
+          "Layanan PSrE eksternal belum tersedia / belum terkonfigurasi di server (503). Anda dapat memilih TTE Internal Sementara (INTERNAL_PIN) bila diizinkan kebijakan."
+        );
+      } else if (status === 401 && signatureType === "INTERNAL_PIN") {
+        setRequestError(
+          "Verifikasi ulang gagal (401). Periksa kembali kata sandi akun atau kode TOTP MFA Anda."
+        );
+      } else {
+        setRequestError(formatErrorMessage(e));
+      }
     } finally {
       setRequestBusy(false);
       requestInFlightRef.current = false;
@@ -325,6 +384,31 @@ export default function DocumentsPage() {
     } finally {
       setRetryingId(null);
       retryInFlightRef.current = false;
+    }
+  };
+
+  const handleConfirmRevoke = async () => {
+    if (!revokeTarget) return;
+    const trimmed = revokeReason.trim();
+    if (trimmed.length < 5) {
+      setRevokeError("Alasan pencabutan wajib diisi minimal 5 karakter.");
+      return;
+    }
+    setRevokeBusy(true);
+    setRevokeError(null);
+    try {
+      await documentService.revokeDocument(revokeTarget.id, trimmed);
+      setRevokeTarget(null);
+      setRevokeReason("");
+      setStatusMessage(
+        "Dokumen berhasil dicabut (status VOID). Token verifikasi QR publik kini mengembalikan REVOKED."
+      );
+      await loadDocuments();
+      statusRegionRef.current?.focus();
+    } catch (e) {
+      setRevokeError(formatErrorMessage(e));
+    } finally {
+      setRevokeBusy(false);
     }
   };
 
@@ -427,6 +511,22 @@ export default function DocumentsPage() {
                 );
                 const isPolling = Boolean(doc.signature && statusView.isActive);
 
+                const sigs = doc.allSignatures ?? (doc.signature ? [doc.signature] : []);
+                const hasCertifiedPsre = sigs.some(
+                  (s) =>
+                    s.signature_type === "CERTIFIED_PSRE" &&
+                    (s.status === "SIGNED" || s.status === "PROCESSING")
+                );
+                const isInternalSigned = Boolean(
+                  doc.signature &&
+                    doc.signature.signature_type === "INTERNAL_PIN" &&
+                    statusView.isSigned &&
+                    !hasCertifiedPsre
+                );
+                const isRevoked =
+                  doc.qrRevoked === true ||
+                  (doc.renderResult?.status ?? "").toUpperCase() === "VOID";
+
                 return (
                   <Card key={doc.id} className="p-4">
                     <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
@@ -437,13 +537,21 @@ export default function DocumentsPage() {
                         <div>
                           <p className="font-medium text-foreground">{doc.title}</p>
                           <p className="text-xs text-muted-foreground">
-                            {doc.documentType} · {formatDate(doc.createdAt)}
+                            {doc.documentType}
+                            {doc.versionNo ? ` · v${doc.versionNo}` : ""} ·{" "}
+                            {formatDate(doc.createdAt)}
                           </p>
                           <div className="mt-1 flex flex-wrap items-center gap-2">
-                            {doc.renderResult && (
+                            {doc.renderResult && !isRevoked && (
                               <Badge variant="success">
                                 <ShieldCheck className="mr-1 size-3" />
                                 PDF Ready
+                              </Badge>
+                            )}
+                            {isRevoked && (
+                              <Badge variant="danger">
+                                <Ban className="mr-1 size-3" />
+                                Dicabut (VOID)
                               </Badge>
                             )}
                             {doc.signature && (
@@ -451,6 +559,14 @@ export default function DocumentsPage() {
                                 status={doc.signature.status}
                                 animate={isPolling}
                               />
+                            )}
+                            {doc.signature?.signature_type === "INTERNAL_PIN" && (
+                              <Badge variant="warning">
+                                TTE Internal (Non-PSrE / Sementara)
+                              </Badge>
+                            )}
+                            {doc.signature?.signature_type === "CERTIFIED_PSRE" && (
+                              <Badge variant="info">PSrE Tersertifikasi</Badge>
                             )}
                             {doc.signature && !statusView.known && (
                               <span className="text-xs text-muted-foreground">
@@ -461,6 +577,11 @@ export default function DocumentsPage() {
                               <Badge variant="default">
                                 {doc.signature.provider_code}
                               </Badge>
+                            )}
+                            {doc.signature?.certificate_serial && (
+                              <span className="font-mono text-[11px] text-muted-foreground">
+                                {doc.signature.certificate_serial}
+                              </span>
                             )}
                             {doc.signature?.retry_count != null &&
                               doc.signature.retry_count > 0 && (
@@ -503,15 +624,34 @@ export default function DocumentsPage() {
                             Verifikasi
                           </Button>
                         )}
-                        {!doc.signature && (
+                        {!isRevoked && (!doc.signature || isInternalSigned) && (
                           <Can action="documents.request-signature">
                             <Button
                               size="sm"
+                              variant={isInternalSigned ? "outline" : "primary"}
                               className="min-h-11"
                               onClick={() => openRequestDialog(doc)}
                             >
                               <PenLine className="size-3.5" />
-                              Request TTE
+                              {isInternalSigned ? "Upgrade ke PSrE" : "Request TTE"}
+                            </Button>
+                          </Can>
+                        )}
+                        {!isRevoked && (
+                          <Can action="documents.request-signature">
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              className="min-h-11 text-danger-600"
+                              onClick={() => {
+                                setRevokeError(null);
+                                setRevokeReason("");
+                                setRevokeTarget(doc);
+                              }}
+                              data-testid="btn-revoke-doc"
+                            >
+                              <Ban className="size-3.5" />
+                              Cabut
                             </Button>
                           </Can>
                         )}
@@ -747,12 +887,13 @@ export default function DocumentsPage() {
 
       {requestTarget && (
         <RequestSignatureDialog
+          key={`${requestTarget.id}:${requestTarget.hasInternalSigned ? "int" : "new"}:${requestTarget.hasCertifiedPsre ? "psre" : "no"}`}
           document={requestTarget}
           open
           busy={requestBusy}
           error={requestError}
           onClose={() => setRequestTarget(null)}
-          onConfirm={(type) => void handleRequestSignature(type)}
+          onConfirm={(type, stepUp) => void handleRequestSignature(type, stepUp)}
         />
       )}
 
@@ -766,6 +907,57 @@ export default function DocumentsPage() {
           onClose={() => setRetryTarget(null)}
           onConfirm={() => void handleRetrySignature()}
         />
+      )}
+
+      {revokeTarget && (
+        <Modal
+          open
+          onClose={() => !revokeBusy && setRevokeTarget(null)}
+          title="Cabut Dokumen / Sertifikat"
+          description="Pencabutan mengubah status dokumen menjadi VOID dan menandai token QR publik sebagai REVOKED secara permanen."
+        >
+          <div className="space-y-4">
+            <div className="rounded-xl border border-danger-200 bg-danger-50 p-3 text-sm text-danger-700">
+              Dokumen: <strong>{revokeTarget.title}</strong> ({revokeTarget.documentType})
+            </div>
+            <div>
+              <label
+                htmlFor="doc-revoke-reason"
+                className="mb-1 block text-sm font-medium text-text-secondary"
+              >
+                Alasan Pencabutan (wajib, min. 5 karakter) *
+              </label>
+              <textarea
+                id="doc-revoke-reason"
+                rows={3}
+                value={revokeReason}
+                onChange={(e) => setRevokeReason(e.target.value)}
+                placeholder="Contoh: Koreksi pembatasan kerja berdasarkan hasil review ulang Sp.Ok"
+                disabled={revokeBusy}
+                className="w-full rounded-xl border border-input bg-card p-3 text-sm text-foreground"
+              />
+            </div>
+            {revokeError && (
+              <p className="rounded-xl bg-danger-50 p-2.5 text-xs text-danger-700" role="alert">
+                {revokeError}
+              </p>
+            )}
+            <div className="flex justify-end gap-2">
+              <Button variant="ghost" onClick={() => setRevokeTarget(null)} disabled={revokeBusy}>
+                Batal
+              </Button>
+              <Button
+                variant="danger"
+                onClick={() => void handleConfirmRevoke()}
+                loading={revokeBusy}
+                data-testid="confirm-revoke-doc"
+              >
+                <Ban className="size-4" />
+                Cabut Permanen
+              </Button>
+            </div>
+          </div>
+        </Modal>
       )}
     </div>
   );

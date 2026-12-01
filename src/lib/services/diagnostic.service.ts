@@ -1,5 +1,23 @@
 import { apiClient } from "@/lib/api-client";
 
+export interface BackendLabTestType {
+  id: string;
+  code: string;
+  name: string;
+  specimen_type: string;
+  unit?: string | null;
+  reference_range?: unknown;
+  active?: boolean;
+}
+
+export interface UploadedRadiologyAttachment {
+  objectKey: string;
+  sha256Hash: string;
+  fileName: string;
+  contentType: string;
+  sizeBytes: number;
+}
+
 export interface BackendLabOrderItem {
   id: string;
   lab_test_type_id: string;
@@ -27,6 +45,10 @@ export interface BackendLabOrder {
   ordered_by?: string | null;
   status: string;
   ordered_at: string;
+  encounter?: {
+    id?: string;
+    patient?: { id?: string; full_name?: string; medical_record_no?: string };
+  } | null;
   order_items?: BackendLabOrderItem[];
 }
 
@@ -46,6 +68,12 @@ export interface BackendLabResult {
   verified_by?: string | null;
   verified_at?: string | null;
   values?: BackendLabResultValue[];
+  verifications?: Array<{
+    id: string;
+    verified_by?: string | null;
+    comment?: string | null;
+    verified_at?: string;
+  }>;
 }
 
 /** Hasil lab yang ditempel pada item order (dari `GET /diagnostic/lab-orders/:id`). */
@@ -61,6 +89,13 @@ export interface BackendRadiologyOrder {
   ordered_by?: string | null;
   status: string;
   ordered_at: string;
+  encounter?: {
+    id?: string;
+    patient?: { id?: string; full_name?: string; medical_record_no?: string };
+  } | null;
+  result?: BackendRadiologyResult | null;
+  /** Kompatibilitas lama */
+  radiology_result?: BackendRadiologyResult | null;
 }
 
 export interface BackendRadiologyResult {
@@ -73,7 +108,33 @@ export interface BackendRadiologyResult {
   files?: Array<{ id: string; object_key: string; sha256_hash?: string }>;
 }
 
+export function extractLabResultsFromOrders(orders: BackendLabOrder[]): BackendLabResult[] {
+  const results: BackendLabResult[] = [];
+  for (const order of orders ?? []) {
+    for (const item of order.order_items ?? []) {
+      const r = item.lab_result;
+      if (r) {
+        results.push({
+          id: r.id,
+          lab_order_item_id: item.id,
+          status: r.status,
+          verified_by: r.verified_by,
+          verified_at: r.verified_at,
+          values: r.values,
+          verifications: r.verifications,
+        });
+      }
+    }
+  }
+  return results;
+}
+
 export const diagnosticService = {
+  async listLabTestTypes(search?: string): Promise<BackendLabTestType[]> {
+    const qs = search?.trim() ? `?search=${encodeURIComponent(search.trim())}` : "";
+    return apiClient.get<BackendLabTestType[]>(`/diagnostic/lab-test-types${qs}`);
+  },
+
   async listLabOrders(params?: {
     encounterId?: string;
     mcuCycleId?: string;
@@ -97,30 +158,13 @@ export const diagnosticService = {
     return apiClient.get<BackendLabOrder>(`/diagnostic/lab-orders/${id}`);
   },
 
-  /**
-   * Daftar hasil lab — backend tidak menyediakan `GET /diagnostic/lab-results`
-   * (hanya `POST` submit & verify). Hasil dikumpulkan dari `lab_result` yang
-   * di-include tiap item pada daftar order, sehingga satu round-trip cukup.
-   */
-  async listLabOrderResults(): Promise<BackendLabResult[]> {
-    const orders = await diagnosticService.listLabOrders();
-    const results: BackendLabResult[] = [];
-    for (const order of orders) {
-      for (const item of order.order_items ?? []) {
-        const r = item.lab_result;
-        if (r) {
-          results.push({
-            id: r.id,
-            lab_order_item_id: item.id,
-            status: r.status,
-            verified_by: r.verified_by,
-            verified_at: r.verified_at,
-            values: r.values,
-          });
-        }
-      }
-    }
-    return results;
+  async listLabOrderResults(params?: {
+    encounterId?: string;
+    mcuCycleId?: string;
+    limit?: number;
+  }): Promise<BackendLabResult[]> {
+    const orders = await diagnosticService.listLabOrders(params);
+    return extractLabResultsFromOrders(orders);
   },
 
   async createLabOrder(input: {
@@ -196,6 +240,23 @@ export const diagnosticService = {
     return apiClient.post<BackendRadiologyResult>(
       "/diagnostic/radiology-results",
       input
+    );
+  },
+
+  async uploadRadiologyFile(file: File): Promise<UploadedRadiologyAttachment> {
+    const formData = new FormData();
+    formData.append("file", file);
+    return apiClient.postForm<UploadedRadiologyAttachment>(
+      "/diagnostic/radiology-files/upload",
+      formData
+    );
+  },
+
+  async getRadiologyFileDownloadUrl(
+    fileId: string
+  ): Promise<{ id: string; url: string; objectKey?: string; expiresIn: number }> {
+    return apiClient.get<{ id: string; url: string; objectKey?: string; expiresIn: number }>(
+      `/diagnostic/radiology-files/${fileId}/download`
     );
   },
 };

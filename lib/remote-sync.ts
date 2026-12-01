@@ -186,23 +186,78 @@ function keepLocalClinicalTrace(prev: ClinicVisit, next: ClinicVisit): ClinicVis
   };
 }
 
+const LOCKED_RECORD_STATUSES = new Set(["LOCKED", "FINAL", "AMENDED", "VOID"]);
+
 export async function syncQueues(siteId?: string): Promise<ClinicVisit[]> {
-  // Fase 4 — bila caller tidak menentukan site, pakai scope site aktif dari UI
-  // (GET /clinic/queues?siteId= didukung backend).
   const activeSiteId = useStore.getState().activeSiteId;
-  const tickets = await encounterService.getQueues(siteId ?? activeSiteId ?? undefined);
+  const resolvedSiteId = siteId ?? activeSiteId ?? undefined;
+  const [tickets, encResult] = await Promise.all([
+    encounterService.getQueues(resolvedSiteId),
+    encounterService
+      .listEncounters({ siteId: resolvedSiteId, page: 1, limit: 100 })
+      .catch(() => ({ data: [] })),
+  ]);
   const fresh = tickets.map(mapQueueTicket);
   const visits = useStore.getState().visits;
   const queuedIds = new Set(fresh.map((v) => v.id));
   const merged = fresh.map((next) => {
     const prev = visits.find((v) => v.id === next.id);
-    return prev ? keepLocalClinicalTrace(prev, next) : next;
+    const encMatch = next.appointmentId
+      ? encResult.data.find((e) => e.appointment_id === next.appointmentId)
+      : undefined;
+    const base = prev ? keepLocalClinicalTrace(prev, next) : next;
+    if (!encMatch) return base;
+    const isLocked = LOCKED_RECORD_STATUSES.has(String(encMatch.status ?? "").toUpperCase());
+    return {
+      ...base,
+      encounterId: encMatch.id,
+      recordStatus: isLocked ? ("LOCKED" as const) : ("DRAFT" as const),
+      lockedAt: encMatch.locked_at ?? encMatch.finalized_at ?? base.lockedAt,
+      chiefComplaint: encMatch.soap_note?.subjective || base.chiefComplaint,
+      initialExam: encMatch.soap_note?.objective || base.initialExam,
+      diagnosisNote: encMatch.soap_note?.assessment || base.diagnosisNote,
+      treatment: encMatch.soap_note?.plan || base.treatment,
+    };
   });
-  // Kunjungan yang dibuat via POST /clinic/encounters (bukan dari antrean)
-  // tetap ditampilkan — kalau tidak, bukti "SOAP tersimpan" hilang begitu
-  // halaman Rekam Medis di-refresh.
-  const localEncounters = visits.filter((v) => v.encounterId && !queuedIds.has(v.id));
-  const result = [...merged, ...localEncounters];
+
+  const matchedEncounterIds = new Set(
+    merged.map((m) => m.encounterId).filter((id): id is string => Boolean(id))
+  );
+
+  // Tambahkan encounter backend yang tidak terikat tiket antrean aktif (mis. walk-in / historis)
+  const standaloneEncounters: ClinicVisit[] = encResult.data
+    .filter((enc) => !matchedEncounterIds.has(enc.id))
+    .map((enc, idx) => {
+      const started = iso(enc.started_at);
+      const isLocked = LOCKED_RECORD_STATUSES.has(String(enc.status ?? "").toUpperCase());
+      return {
+        id: enc.id,
+        encounterId: enc.id,
+        appointmentId: enc.appointment_id ?? undefined,
+        recordStatus: isLocked ? "LOCKED" : "DRAFT",
+        lockedAt: enc.locked_at ?? enc.finalized_at ?? undefined,
+        visitNumber: `ENC-${enc.id.slice(0, 8).toUpperCase()}`,
+        queueNumber: idx + 1,
+        employeeId: enc.patient_id,
+        locationId: "",
+        date: started.slice(0, 10),
+        time: started
+          ? new Date(started).toLocaleTimeString("id-ID", { hour: "2-digit", minute: "2-digit" })
+          : "",
+        chiefComplaint: enc.soap_note?.subjective ?? "",
+        initialExam: enc.soap_note?.objective ?? "",
+        diagnosisIds: [],
+        diagnosisNote: enc.soap_note?.assessment ?? "",
+        treatment: enc.soap_note?.plan ?? "",
+        doctorNote: "",
+        status: isLocked ? "Locked" : "In Consultation",
+        createdAt: started,
+      };
+    });
+
+  const existingIds = new Set([...queuedIds, ...standaloneEncounters.map((e) => e.id)]);
+  const localEncounters = visits.filter((v) => v.encounterId && !existingIds.has(v.id));
+  const result = [...merged, ...standaloneEncounters, ...localEncounters];
   useStore.setState({ visits: result });
   return result;
 }
@@ -216,6 +271,7 @@ export function mapMcuTypeToBackend(type: string): McuType {
     Periodic: "ANNUAL_PERIODIC",
     "Return to Work": "POST_ILLNESS",
     Special: "SPECIAL_HAZARD",
+    "Offshore Clearance": "OFFSHORE_CLEARANCE",
   };
   return map[type] ?? "ANNUAL_PERIODIC";
 }
@@ -225,7 +281,7 @@ const MCU_TYPE_MAP: Record<string, MCU["type"]> = {
   ANNUAL_PERIODIC: "Periodic",
   POST_ILLNESS: "Return to Work",
   SPECIAL_HAZARD: "Special",
-  OFFSHORE_CLEARANCE: "Special",
+  OFFSHORE_CLEARANCE: "Offshore Clearance",
 };
 
 export function mapHealthToFtw(status: string): FtwStatus {
@@ -360,16 +416,33 @@ export async function syncWorkHealthStatus(
  * mendapatkan `qrToken` (verifikasi publik /verify/[token]) dan status
  * revoked/expired dari token QR-nya.
  */
+const MEDICAL_ROLES_FOR_DOCUMENTS = new Set([
+  "dokter-oh",
+  "dokter-klinik",
+  "perawat",
+  "admin-klinik",
+  "lab",
+  "apoteker",
+  "admin",
+]);
+
 export async function syncCertificates(
   page = 1,
   limit = PAGE_SIZE
 ): Promise<HealthCertificate[]> {
+  const { activeSiteName, currentUserId, users } = useStore.getState();
+  const currentRole = users.find((u) => u.id === currentUserId)?.role;
+  const canQueryDocuments = !currentRole || MEDICAL_ROLES_FOR_DOCUMENTS.has(currentRole);
+
   const [res, docsRes] = await Promise.all([
     mcuService.list({ page, limit }),
-    documentService.getDocuments({ page: 1, limit: 100, documentType: "FTW_CERTIFICATE" }),
+    canQueryDocuments
+      ? documentService
+          .getDocuments({ page: 1, limit: 100, documentType: "FTW_CERTIFICATE" })
+          .catch(() => ({ data: [] as BackendDocument[] }))
+      : Promise.resolve({ data: [] as BackendDocument[] }),
   ]);
   const docs: BackendDocument[] = docsRes.data ?? [];
-  const { activeSiteName } = useStore.getState();
   const rows = (res.data ?? []).filter((c) => {
     if (!activeSiteName) return true;
     const siteName = c.patient?.employee?.site?.name;
@@ -381,12 +454,11 @@ export async function syncCertificates(
     const whs = mapWorkHealthStatus(cycle);
     if (!whs) continue; // belum ada keputusan FTW -> belum ada sertifikat
 
-    // renderPdf memakai judul `Sertifikat Kelaikan Kerja <mcuNumber>` —
-    // satu-satunya penghubung dokumen backend <-> siklus MCU (schema
-    // Document tidak menyimpan referenceId).
     const mcuNumber = `MCU-${cycle.id.slice(0, 8).toUpperCase()}`;
-    const doc = docs.find((d) => (d.title ?? "").includes(mcuNumber));
-    const revoked = doc?.qr_token?.revoked === true;
+    const doc = docs.find(
+      (d) => d.source_id === cycle.id || (d.title ?? "").includes(mcuNumber)
+    );
+    const revoked = doc?.qr_token?.revoked === true || doc?.status === "VOID";
     const expired =
       whs.validUntil !== "" && new Date(whs.validUntil).getTime() < Date.now();
 

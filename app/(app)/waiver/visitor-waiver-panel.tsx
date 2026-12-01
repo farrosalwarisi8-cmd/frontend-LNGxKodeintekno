@@ -27,7 +27,7 @@ import {
   visitorWaiverService,
   type BackendVisitorWaiver,
 } from "@/lib/services/visitor-waiver.service";
-import { Ship, CheckCircle, Clock, XCircle, Plus, Search } from "lucide-react";
+import { Ship, CheckCircle, Clock, XCircle, Plus, Search, Eye, ExternalLink } from "lucide-react";
 
 const EMPTY_FORM = {
   visitorName: "",
@@ -85,7 +85,11 @@ export default function VisitorWaiverPanel() {
   const [formData, setFormData] = useState({ ...EMPTY_FORM });
   const [saving, setSaving] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [createdLink, setCreatedLink] = useState<string | null>(null);
   const [actingId, setActingId] = useState<string | null>(null);
+  const [detailRow, setDetailRow] = useState<BackendVisitorWaiver | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailOpen, setDetailOpen] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -121,7 +125,7 @@ export default function VisitorWaiverPanel() {
     setSaving(true);
     try {
       const days = Number(formData.validDays);
-      await visitorWaiverService.create({
+      const created = await visitorWaiverService.create({
         visitorName: formData.visitorName.trim(),
         email: formData.email.trim(),
         purpose: formData.purpose.trim(),
@@ -132,6 +136,9 @@ export default function VisitorWaiverPanel() {
         healthDeclaration: formData.healthDeclaration.trim() || undefined,
         validDays: Number.isFinite(days) && days > 0 ? days : 14,
       });
+      if (created.verificationToken && typeof window !== "undefined") {
+        setCreatedLink(`${window.location.origin}/public/waiver/${created.verificationToken}`);
+      }
       setShowModal(false);
       setFormData({ ...EMPTY_FORM });
       await load();
@@ -155,6 +162,19 @@ export default function VisitorWaiverPanel() {
     }
   };
 
+  const handleOpenDetail = async (id: string) => {
+    setDetailOpen(true);
+    setDetailLoading(true);
+    setDetailRow(null);
+    try {
+      setDetailRow(await visitorWaiverService.get(id));
+    } catch {
+      setDetailRow(rows.find((r) => r.id === id) ?? null);
+    } finally {
+      setDetailLoading(false);
+    }
+  };
+
   const pending = rows.filter((r) => PENDING_STATUSES.has(r.status ?? "")).length;
   const approved = rows.filter((r) => APPROVED_STATUSES.has(r.status ?? "")).length;
   const rejected = rows.filter((r) => REJECTED_STATUSES.has(r.status ?? "")).length;
@@ -172,6 +192,20 @@ export default function VisitorWaiverPanel() {
       {actionError && (
         <div className="rounded-xl border border-danger-200 bg-danger-50 p-3 text-sm text-danger-700">
           {actionError}
+        </div>
+      )}
+      {createdLink && (
+        <div className="rounded-xl border border-success-200 bg-success-50 p-3 text-sm text-success-700">
+          <p className="font-medium">Visitor waiver dibuat &amp; tautan verifikasi publik siap:</p>
+          <a
+            href={createdLink}
+            target="_blank"
+            rel="noreferrer"
+            className="mt-1 inline-flex items-center gap-1 font-mono text-xs underline break-all"
+          >
+            {createdLink}
+            <ExternalLink className="size-3 shrink-0" />
+          </a>
         </div>
       )}
 
@@ -281,20 +315,31 @@ export default function VisitorWaiverPanel() {
                   <div className="space-y-1">
                     <p className="font-medium text-foreground">{row.visitor_name}</p>
                     <p className="text-xs text-muted-foreground">
-                      {row.company || "Perusahaan tidak diisi"} · {row.email}
+                      {row.company || "Perusahaan tidak diisi"} ·{" "}
+                      {row.waiver_consent?.email ?? row.email ?? "—"}
                     </p>
                     <p className="text-xs text-muted-foreground">{row.purpose}</p>
                     <p className="text-xs text-muted-foreground">
                       Berlaku sampai {formatDate(row.valid_until ?? "")}
-                      {row.consent?.used_at
-                        ? ` · dikonfirmasi ${formatDate(row.consent.used_at)}`
+                      {row.waiver_consent?.approved_at || row.consent?.used_at
+                        ? ` · dikonfirmasi ${formatDate((row.waiver_consent?.approved_at ?? row.consent?.used_at) || "")}`
                         : " · belum dikonfirmasi pengunjung"}
                     </p>
                   </div>
                   <div className="flex flex-col items-start gap-2 sm:items-end">
-                    <Badge variant={STATUS_VARIANT[status] ?? "default"}>
-                      {STATUS_LABEL[status] ?? status}
-                    </Badge>
+                    <div className="flex items-center gap-2">
+                      <Badge variant={STATUS_VARIANT[status] ?? "default"}>
+                        {STATUS_LABEL[status] ?? status}
+                      </Badge>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => void handleOpenDetail(row.id)}
+                      >
+                        <Eye className="size-3.5" />
+                        Detail
+                      </Button>
+                    </div>
                     {isPending && (
                       <div className="flex gap-2">
                         <Can action="waiver.decide">
@@ -394,6 +439,57 @@ export default function VisitorWaiverPanel() {
               </Button>
             </div>
           </div>
+        </Modal>
+      )}
+      {detailOpen && (
+        <Modal open onClose={() => setDetailOpen(false)} title="Detail Visitor Waiver">
+          {detailLoading && <Skeleton className="h-32 w-full" />}
+          {!detailLoading && detailRow && (
+            <dl className="space-y-3 text-sm">
+              <div className="flex items-center justify-between">
+                <span className="font-semibold text-foreground">{detailRow.visitor_name}</span>
+                <Badge variant={STATUS_VARIANT[detailRow.status] ?? "default"}>
+                  {STATUS_LABEL[detailRow.status] ?? detailRow.status}
+                </Badge>
+              </div>
+              <div>
+                <dt className="text-xs text-muted-foreground">Email</dt>
+                <dd>{detailRow.waiver_consent?.email ?? detailRow.email ?? "—"}</dd>
+              </div>
+              <div>
+                <dt className="text-xs text-muted-foreground">Tujuan Kunjungan</dt>
+                <dd>{detailRow.purpose}</dd>
+              </div>
+              <div>
+                <dt className="text-xs text-muted-foreground">Berlaku Hingga</dt>
+                <dd>{detailRow.valid_until ? formatDate(detailRow.valid_until) : "—"}</dd>
+              </div>
+              {detailRow.deviation && (
+                <div>
+                  <dt className="text-xs text-muted-foreground">Deviasi Medis</dt>
+                  <dd>{detailRow.deviation}</dd>
+                </div>
+              )}
+              {detailRow.medication && (
+                <div>
+                  <dt className="text-xs text-muted-foreground">Obat yang Dikonsumsi</dt>
+                  <dd>{detailRow.medication}</dd>
+                </div>
+              )}
+              {detailRow.exposure_risk && (
+                <div>
+                  <dt className="text-xs text-muted-foreground">Risiko Paparan</dt>
+                  <dd>{detailRow.exposure_risk}</dd>
+                </div>
+              )}
+              {detailRow.health_declaration && (
+                <div>
+                  <dt className="text-xs text-muted-foreground">Deklarasi Kesehatan</dt>
+                  <dd>{detailRow.health_declaration}</dd>
+                </div>
+              )}
+            </dl>
+          )}
         </Modal>
       )}
     </div>

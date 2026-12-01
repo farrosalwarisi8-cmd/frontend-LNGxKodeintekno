@@ -33,6 +33,17 @@ import { getDefaultSiteCode } from "@/lib/env";
 /** Kode site default untuk pendaftaran perangkat (override via env). */
 const DEFAULT_SITE_CODE = getDefaultSiteCode();
 
+const ENTITY_TYPE_BACKEND_MAP: Record<string, string> = {
+  SOAP_DRAFT: "SOAP_NOTE",
+  DISPENSING: "PHARMACY_DISPENSE",
+  EMERGENCY_NOTE: "CLINICAL_ENCOUNTER",
+  MCU_SUBMISSION: "FTW_ASSESSMENT",
+};
+
+function toBackendEntityType(entityType: string): string {
+  return ENTITY_TYPE_BACKEND_MAP[entityType] ?? entityType;
+}
+
 export interface SyncIncident {
   type: "conflict" | "failed" | "batch-failed";
   recordId: string;
@@ -214,11 +225,10 @@ async function runFlush(options: {
       device.deviceId,
       pending.map((record) => ({
         localRecordId: record.id,
-        entityType: record.entityType,
+        entityType: toBackendEntityType(record.entityType),
+        localRecordedAt: record.createdAt,
         payload: {
           ...record.payload,
-          // Jejak waktu perekaman offline ikut dikirim agar backend dapat
-          // mengurutkan kejadian meski diterima lebih lambat.
           recordedAt: record.createdAt,
         },
       }))

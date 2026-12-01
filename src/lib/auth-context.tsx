@@ -6,13 +6,14 @@ import {
   toSessionUser,
   type SessionUser,
 } from "./services/auth.service";
-import { getToken, clearToken } from "./api-client";
+import { getToken, clearToken, decodeJwtPayload } from "./api-client";
 
 interface AuthUser {
   id: string;
   username: string;
   name: string;
   role: string;
+  backendRoles?: string[];
   isMedicalRole: boolean;
 }
 
@@ -43,13 +44,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const token = getToken();
       if (token) {
         try {
-          const payload = JSON.parse(atob(token.split(".")[1]));
+          const payload = decodeJwtPayload(token);
+          if (!payload) throw new Error("Invalid JWT payload");
+          const roles = Array.isArray(payload.roles)
+            ? payload.roles.filter((r): r is string => typeof r === "string")
+            : typeof payload.role === "string"
+              ? [payload.role]
+              : [];
           const mapped: SessionUser = toSessionUser({
-            id: payload.sub,
-            username: payload.username,
-            email: payload.email,
-            roles: payload.roles ?? (payload.role ? [payload.role] : []),
-            isMedicalRole: payload.isMedicalRole ?? false,
+            id: String(payload.sub ?? ""),
+            username: String(payload.username ?? ""),
+            email: typeof payload.email === "string" ? payload.email : undefined,
+            roles,
+            isMedicalRole: Boolean(payload.isMedicalRole),
           });
           if (alive) {
             setUser({
@@ -57,6 +64,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
               username: mapped.username,
               name: mapped.name,
               role: mapped.role,
+              backendRoles: mapped.backendRoles,
               isMedicalRole: mapped.isMedicalRole,
             });
           }

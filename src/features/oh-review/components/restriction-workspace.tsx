@@ -76,7 +76,7 @@ export function RestrictionWorkspace() {
           patientName: cycle.patientName,
           employeeNo: cycle.employeeNo,
           ftwStatus: cycle.ftwStatus,
-          active: !["CLOSED", "RESOLVED", "LIFTED", "ENDED"].includes(
+          active: !["CLOSED", "RESOLVED", "LIFTED", "ENDED", "REVOKED"].includes(
             (restriction.status ?? "").toUpperCase()
           ),
         }))

@@ -146,22 +146,20 @@ describe.runIf(LIVE)("Integrasi live backend (Modul 1-10)", () => {
     expect(detail.username).toBe(first.username);
   });
 
-  it("Modul 7 — create/update user ditolak eksplisit (route belum ada di backend)", async () => {
-    // Backend `iam/users` hanya read-only + unlock. Test ini mengunci kontrak:
-    // bila backend kelak menambah POST/PATCH, test ini gagal dan harus
-    // diperbarui bersama mapper UI — bukan diam-diam lolos.
-    await expect(
-      iamService.createUser({
-        username: `live.uji.${Date.now()}`,
-        email: `live.uji.${Date.now()}@layargas.co.id`,
-        password: "LiveUjiTahap3!",
-        roleCode: "NURSE",
-      })
-    ).rejects.toThrow(/belum tersedia di backend/i);
+  it("Modul 7 — POST /iam/users & PATCH /iam/users/:id tersedia di backend", async () => {
+    const suffix = Date.now().toString(36);
+    const created = await iamService.createUser({
+      username: `live.uji.${suffix}`,
+      email: `live.uji.${suffix}@layargas.co.id`,
+      password: "LiveUjiTahap3!",
+      roleCode: "NURSE",
+      siteCode: "SITE-PLANT-01",
+    });
+    expect(created.id).toBeTruthy();
+    expect(created.username).toBe(`live.uji.${suffix}`);
 
-    await expect(
-      iamService.updateUser("00000000-0000-0000-0000-000000000000", { active: false })
-    ).rejects.toThrow(/belum tersedia di backend/i);
+    const updated = await iamService.updateUser(created.id, { active: false });
+    expect(updated.active).toBe(false);
   });
 
   it("Modul 7 — POST /iam/users/:id/unlock tersedia (route backend nyata)", async () => {

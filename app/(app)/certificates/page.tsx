@@ -20,7 +20,7 @@ import { Input } from "@/shared/components/design-system/input";
 import { Select } from "@/shared/components/design-system/select";
 import { Modal } from "@/shared/components/design-system/modal";
 import { formatDate } from "@/lib/format";
-import { Search, BadgeCheck, Plus, QrCode, ShieldCheck, ExternalLink } from "lucide-react";
+import { Search, BadgeCheck, Plus, QrCode, ShieldCheck, ExternalLink, Ban } from "lucide-react";
 import { StatusBadge } from "@/components/status-badge";
 import { classifyVerifyResult } from "@/features/tte/verify-state";
 import {
@@ -44,8 +44,6 @@ export default function CertificatesPage() {
   const certificates = useStore((s) => s.certificates);
   const employees = useStore((s) => s.employees);
   const mcus = useStore((s) => s.mcus);
-  const issueCertificate = useStore((s) => s.issueCertificate);
-  const revokeCertificate = useStore((s) => s.revokeCertificate);
   const can = useCan();
 
   const [search, setSearch] = useState("");
@@ -53,12 +51,29 @@ export default function CertificatesPage() {
   const [msg, setMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
+  // Pencabutan sertifikat (POST /documents/:id/revoke)
+  const [revokeCertTarget, setRevokeCertTarget] = useState<{
+    id: string;
+    certNumber: string;
+    patientName: string;
+  } | null>(null);
+  const [revokeReason, setRevokeReason] = useState("");
+  const [revokeBusy, setRevokeBusy] = useState(false);
+  const [revokeError, setRevokeError] = useState<string | null>(null);
+
   // Konfirmasi eksplisit sebelum render + request TTE. Satu klik pada
   // "Terbitkan" hanya membuka dialog; tidak ada request sebelum konfirmasi.
   const [issueTarget, setIssueTarget] = useState<IssueTarget | null>(null);
-  const [issueType, setIssueType] = useState<BackendSignatureType>("CERTIFIED_PSRE");
+  const [issueType, setIssueType] = useState<BackendSignatureType>("INTERNAL_PIN");
+  const [issuePassword, setIssuePassword] = useState("");
+  const [issueTotpCode, setIssueTotpCode] = useState("");
+  const [issueReason, setIssueReason] = useState("");
   const [issueError, setIssueError] = useState<string | null>(null);
   const issueInFlightRef = useRef(false);
+  /** Simpan hasil render per mcuId agar retry 401/503 tidak membuat PDF duplikat. */
+  const renderedDocByMcuRef = useRef<
+    Record<string, { documentId: string; verificationUrl?: string }>
+  >({});
 
   // Fase 6 — QR verification modal
   const [showQrModal, setShowQrModal] = useState(false);
@@ -89,7 +104,10 @@ export default function CertificatesPage() {
     const emp = employees.find((e) => e.id === mcu.employeeId);
     setIssueError(null);
     setMsg(null);
-    setIssueType("CERTIFIED_PSRE");
+    setIssueType("INTERNAL_PIN");
+    setIssuePassword("");
+    setIssueTotpCode("");
+    setIssueReason("");
     setIssueTarget({
       mcuId,
       mcuNumber: mcu.mcuNumber,
@@ -102,10 +120,7 @@ export default function CertificatesPage() {
   /**
    * Setelah konfirmasi:
    *  1. POST /api/v1/documents/render-pdf  -> dokumen + QR token
-   *  2. POST /api/v1/signatures/request     -> permintaan tanda tangan PSrE
-   *
-   * Body request hanya berisi field kontrak (documentId, signatureType).
-   * Browser tidak mengirim secret, callback URL, atau data provider.
+   *  2. POST /api/v1/signatures/request     -> permintaan TTE (INTERNAL_PIN atau CERTIFIED_PSRE)
    */
   const confirmIssue = async () => {
     if (!issueTarget || issueInFlightRef.current) return;
@@ -113,28 +128,76 @@ export default function CertificatesPage() {
       setIssueError("Anda tidak memiliki izin untuk meminta tanda tangan dokumen.");
       return;
     }
+    if (issueType === "INTERNAL_PIN") {
+      if (!issuePassword.trim() && !issueTotpCode.trim()) {
+        setIssueError(
+          "Re-autentikasi wajib untuk TTE Internal: masukkan kata sandi akun dan/atau kode TOTP 6 digit."
+        );
+        return;
+      }
+      if (issueTotpCode.trim() && !/^\d{6}$/.test(issueTotpCode.trim())) {
+        setIssueError("Kode TOTP harus tepat 6 digit angka.");
+        return;
+      }
+    }
     issueInFlightRef.current = true;
     setBusy(true);
     setIssueError(null);
     setMsg(null);
     try {
-      const localId = issueCertificate(issueTarget.mcuId);
-      const doc = await documentService.renderPdf(
-        "FTW_CERTIFICATE",
-        issueTarget.mcuId,
-        `Sertifikat Kelaikan Kerja ${issueTarget.mcuNumber}`
-      );
-      await documentService.requestSignature(doc.documentId, issueType);
-      const qrToken = verifyTokenFromUrl(doc.verificationUrl);
-      if (qrToken && localId) {
-        setEphemeralQrTokens((prev) => ({ ...prev, [localId]: qrToken }));
+      let doc = renderedDocByMcuRef.current[issueTarget.mcuId];
+      if (!doc) {
+        const rendered = await documentService.renderPdf(
+          "FTW_CERTIFICATE",
+          issueTarget.mcuId,
+          `Sertifikat Kelaikan Kerja ${issueTarget.mcuNumber}`
+        );
+        doc = {
+          documentId: rendered.documentId,
+          verificationUrl: rendered.verificationUrl,
+        };
+        renderedDocByMcuRef.current[issueTarget.mcuId] = doc;
       }
+      const sig = await documentService.requestSignature(
+        doc.documentId,
+        issueType,
+        undefined,
+        issueType === "INTERNAL_PIN"
+          ? {
+              signerPassword: issuePassword.trim() || undefined,
+              totpCode: issueTotpCode.trim() || undefined,
+              reason: issueReason.trim() || undefined,
+            }
+          : undefined
+      );
+      const qrToken = verifyTokenFromUrl(doc.verificationUrl);
+      if (qrToken && doc.documentId) {
+        setEphemeralQrTokens((prev) => ({ ...prev, [doc!.documentId]: qrToken }));
+      }
+      delete renderedDocByMcuRef.current[issueTarget.mcuId];
       setIssueTarget(null);
       setMsg(
-        "Permintaan tanda tangan dikirim ke backend. Status akan diverifikasi melalui halaman publik."
+        sig.status === "SIGNED" && issueType === "INTERNAL_PIN"
+          ? "Sertifikat dirender dan ditandatangani dengan TTE Internal Sementara (Non-PSrE). Anda dapat meningkatkannya ke PSrE Tersertifikasi di halaman Dokumen."
+          : "Permintaan tanda tangan dikirim ke backend. Status akan diverifikasi melalui halaman publik."
       );
+      await syncCertificates(1, 100);
     } catch (e) {
-      setIssueError(formatErrorMessage(e));
+      const status =
+        e && typeof e === "object" && "status" in e
+          ? Number((e as { status?: unknown }).status)
+          : 0;
+      if (status === 503 && issueType === "CERTIFIED_PSRE") {
+        setIssueError(
+          "Layanan PSrE eksternal belum terkonfigurasi di server (503). Pilih TTE Internal Sementara (INTERNAL_PIN) jika diizinkan kebijakan."
+        );
+      } else if (status === 401 && issueType === "INTERNAL_PIN") {
+        setIssueError(
+          "Re-autentikasi gagal (401). Periksa kata sandi akun atau kode TOTP MFA Anda."
+        );
+      } else {
+        setIssueError(formatErrorMessage(e));
+      }
     } finally {
       setBusy(false);
       issueInFlightRef.current = false;
@@ -160,6 +223,31 @@ export default function CertificatesPage() {
       setQrError(mapTteError(e));
     } finally {
       setQrVerifying(false);
+    }
+  };
+
+  const handleConfirmRevokeCert = async () => {
+    if (!revokeCertTarget) return;
+    const trimmed = revokeReason.trim();
+    if (trimmed.length < 5) {
+      setRevokeError("Alasan pencabutan wajib diisi minimal 5 karakter.");
+      return;
+    }
+    setRevokeBusy(true);
+    setRevokeError(null);
+    setMsg(null);
+    try {
+      await documentService.revokeDocument(revokeCertTarget.id, trimmed);
+      setRevokeCertTarget(null);
+      setRevokeReason("");
+      setMsg(
+        `Sertifikat ${revokeCertTarget.certNumber} berhasil dicabut (status VOID, QR publik mengembalikan REVOKED).`
+      );
+      await syncCertificates(1, 100);
+    } catch (e) {
+      setRevokeError(formatErrorMessage(e));
+    } finally {
+      setRevokeBusy(false);
     }
   };
 
@@ -302,9 +390,24 @@ export default function CertificatesPage() {
                       </Button>
                     </Link>
                   )}
-                  {cert.status === "valid" && (
-                    <Can action="certificates.revoke">
-                      <Button variant="danger" size="sm" className="min-h-11" onClick={() => revokeCertificate(cert.id)}>
+                  {cert.status !== "revoked" && !cert.id.startsWith("cert-") && (
+                    <Can action="certificates.issue">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="min-h-11 text-danger-600"
+                        onClick={() => {
+                          setRevokeError(null);
+                          setRevokeReason("");
+                          setRevokeCertTarget({
+                            id: cert.id,
+                            certNumber: cert.certNumber,
+                            patientName: emp?.fullName ?? "Pekerja",
+                          });
+                        }}
+                        data-testid="btn-revoke-cert"
+                      >
+                        <Ban className="size-3.5" aria-hidden="true" />
                         Cabut
                       </Button>
                     </Can>
@@ -350,11 +453,51 @@ export default function CertificatesPage() {
               onChange={(e) => setIssueType(e.target.value as BackendSignatureType)}
               options={BACKEND_SIGNATURE_TYPES.map((type) => ({
                 value: type,
-                label: SIGNATURE_TYPE_LABEL[type],
+                label:
+                  type === "INTERNAL_PIN"
+                    ? `${SIGNATURE_TYPE_LABEL[type]} (Non-PSrE / Sementara)`
+                    : SIGNATURE_TYPE_LABEL[type],
               }))}
               helper="Nilai harus merupakan enum yang diterima backend."
               disabled={busy}
             />
+
+            {issueType === "INTERNAL_PIN" && (
+              <div className="space-y-3 rounded-xl border border-warning-200 bg-warning-50/70 p-3">
+                <p className="text-xs text-warning-800">
+                  <strong>Pemberitahuan Hukum (UU ITE &amp; PP 71/2019):</strong>{" "}
+                  <code>INTERNAL_PIN</code> adalah TTE Internal Tidak Tersertifikasi
+                  (Non-PSrE / Sementara). Re-autentikasi penanda tangan wajib dilakukan.
+                </p>
+                <Input
+                  label="Kata Sandi Akun Penanda Tangan"
+                  type="password"
+                  autoComplete="current-password"
+                  value={issuePassword}
+                  onChange={(e) => setIssuePassword(e.target.value)}
+                  placeholder="Masukkan kata sandi akun"
+                  disabled={busy}
+                />
+                <Input
+                  label="Kode TOTP MFA (6 digit — wajib jika MFA aktif)"
+                  inputMode="numeric"
+                  maxLength={6}
+                  value={issueTotpCode}
+                  onChange={(e) =>
+                    setIssueTotpCode(e.target.value.replace(/\D/g, "").slice(0, 6))
+                  }
+                  placeholder="123456"
+                  disabled={busy}
+                />
+                <Input
+                  label="Catatan Penandatanganan (opsional)"
+                  value={issueReason}
+                  onChange={(e) => setIssueReason(e.target.value)}
+                  placeholder="Contoh: Penerbitan FTW operasional sementara"
+                  disabled={busy}
+                />
+              </div>
+            )}
 
             {issueError && (
               <p className="rounded-xl border border-danger-200 bg-danger-50 p-3 text-sm text-danger-700" role="alert">
@@ -426,6 +569,15 @@ export default function CertificatesPage() {
                 </div>
               </div>
               <div className="space-y-1 rounded-xl bg-muted p-3 text-sm">
+                {qrResult.verificationTier && (
+                  <p>
+                    <span className="font-medium">Tingkat Verifikasi:</span>{" "}
+                    {qrResult.isCertifiedPsre === false ||
+                    qrResult.verificationTier === "INTERNAL_NON_CERTIFIED"
+                      ? "TTE Internal (Non-PSrE / Sementara)"
+                      : "TTE Tersertifikasi PSrE"}
+                  </p>
+                )}
                 {qrResult.documentType && (
                   <p><span className="font-medium">Jenis:</span> {qrResult.documentType}</p>
                 )}
@@ -442,6 +594,11 @@ export default function CertificatesPage() {
                   <p><span className="font-medium">Serial Sertifikat:</span> {qrResult.certificateSerial}</p>
                 )}
               </div>
+              {qrResult.legalNotice && (
+                <div className="rounded-xl border border-warning-200 bg-warning-50 p-3 text-xs text-warning-800">
+                  {qrResult.legalNotice}
+                </div>
+              )}
             </div>
           )}
 
@@ -458,6 +615,58 @@ export default function CertificatesPage() {
           )}
         </div>
       </Modal>
+
+      {/* Revoke Certificate Modal */}
+      {revokeCertTarget && (
+        <Modal
+          open
+          onClose={() => !revokeBusy && setRevokeCertTarget(null)}
+          title="Cabut Sertifikat Kelaikan Kerja"
+          description="Sertifikat akan ditandai VOID dan verifikasi QR publik akan menampilkan status REVOKED."
+        >
+          <div className="space-y-4">
+            <div className="rounded-xl border border-danger-200 bg-danger-50 p-3 text-sm text-danger-700">
+              Sertifikat: <strong>{revokeCertTarget.certNumber}</strong> ({revokeCertTarget.patientName})
+            </div>
+            <div>
+              <label
+                htmlFor="cert-revoke-reason"
+                className="mb-1 block text-sm font-medium text-text-secondary"
+              >
+                Alasan Pencabutan (wajib, min. 5 karakter) *
+              </label>
+              <textarea
+                id="cert-revoke-reason"
+                rows={3}
+                value={revokeReason}
+                onChange={(e) => setRevokeReason(e.target.value)}
+                placeholder="Contoh: Perubahan status kelaikan kerja setelah evaluasi ulang Sp.Ok"
+                disabled={revokeBusy}
+                className="w-full rounded-xl border border-input bg-card p-3 text-sm text-foreground"
+              />
+            </div>
+            {revokeError && (
+              <p className="rounded-xl bg-danger-50 p-2.5 text-xs text-danger-700" role="alert">
+                {revokeError}
+              </p>
+            )}
+            <div className="flex justify-end gap-2">
+              <Button variant="ghost" onClick={() => setRevokeCertTarget(null)} disabled={revokeBusy}>
+                Batal
+              </Button>
+              <Button
+                variant="danger"
+                onClick={() => void handleConfirmRevokeCert()}
+                loading={revokeBusy}
+                data-testid="confirm-revoke-cert"
+              >
+                <Ban className="size-4" />
+                Cabut Sertifikat
+              </Button>
+            </div>
+          </div>
+        </Modal>
+      )}
     </div>
   );
 }

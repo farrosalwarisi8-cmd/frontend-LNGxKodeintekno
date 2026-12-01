@@ -45,6 +45,16 @@ export interface BackendSite {
   };
 }
 
+export interface BackendJobTask {
+  id: string;
+  site_id: string;
+  code: string;
+  name: string;
+  exposure_risk?: string | null;
+  active: boolean;
+  site?: { id?: string; code?: string; name?: string };
+}
+
 /**
  * Fase 4 — guard kode duplikat di lapisan client.
  *
@@ -131,5 +141,14 @@ export const masterDataService = {
   },
   async setSiteStatus(id: string, active: boolean, force?: boolean) {
     return apiClient.patch<BackendSite>(`/master-data/sites/${id}/status`, { active, force });
+  },
+
+  async listJobTasks(params: { siteId?: string; active?: boolean; search?: string } = {}) {
+    const query = new URLSearchParams();
+    if (params.siteId) query.set("siteId", params.siteId);
+    if (params.active !== undefined) query.set("active", String(params.active));
+    if (params.search) query.set("search", params.search);
+    const qs = query.toString();
+    return apiClient.get<BackendJobTask[]>(`/master-data/job-tasks${qs ? `?${qs}` : ""}`);
   },
 };

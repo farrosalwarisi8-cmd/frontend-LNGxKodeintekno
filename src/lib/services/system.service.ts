@@ -1,21 +1,15 @@
-import { apiClient } from "@/lib/api-client";
+import { apiClient, API_BASE_URL, ApiError } from "@/lib/api-client";
 
 /**
- * Konfigurasi sistem & observability — endpoint backend:
- *   GET  /api/v1/admin/settings?page=&limit=   (SYSTEM_ADMIN, COMPLIANCE_AUDITOR, DOCTOR_OH)
- *   GET  /api/v1/admin/settings/:key
- *   POST /api/v1/admin/settings               (SYSTEM_ADMIN)
- *   PUT  /api/v1/admin/settings/:key          (SYSTEM_ADMIN)
- *   DELETE /api/v1/admin/settings/:key        (SYSTEM_ADMIN)
- *   POST /api/v1/admin/settings/reset-defaults (SYSTEM_ADMIN)
- *   GET  /api/v1/metrics/json                 (SYSTEM_ADMIN, HSE_MANAGER)
- *   GET  /api/v1/metrics/queue                (SYSTEM_ADMIN, HSE_MANAGER)
- *   GET  /api/v1/metrics/alerts               (SYSTEM_ADMIN, HSE_MANAGER)
- *
- * Catatan: controller terdaftar dengan DUA prefix (`admin/settings` dan
- * `system-settings`); frontend memakai `admin/settings`.
- * Body setting memakai snake_case sesuai DTO backend (`setting_key`,
- * `setting_value`), berbeda dari mayoritas DTO lain yang camelCase.
+ * Konfigurasi sistem & SRE Health Probes — endpoint backend:
+ *   GET    /api/v1/admin/settings?page=&limit=&search= (SYSTEM_ADMIN, COMPLIANCE_AUDITOR, DOCTOR_OH)
+ *   GET    /api/v1/admin/settings/:key
+ *   POST   /api/v1/admin/settings                      (SYSTEM_ADMIN)
+ *   PUT    /api/v1/admin/settings/:key                 (SYSTEM_ADMIN)
+ *   DELETE /api/v1/admin/settings/:key                 (SYSTEM_ADMIN)
+ *   POST   /api/v1/admin/settings/reset-defaults       (SYSTEM_ADMIN)
+ *   GET    /health/liveness                            (Public — di luar prefix /api/v1)
+ *   GET    /health/readiness                           (Public — di luar prefix /api/v1)
  */
 
 export interface BackendSystemSetting {
@@ -31,27 +25,44 @@ export interface CreateSystemSettingInput {
   setting_key: string;
   setting_value: unknown;
   version?: string;
+  effective_at?: string;
 }
 
-export interface MetricPoint {
-  name?: string;
-  value?: number;
-  tags?: Record<string, string>;
-  timestamp?: string;
+export interface HealthLivenessResult {
+  status: string;
+  timestamp: string;
+  uptime: number;
 }
 
-export interface WorkerStatus {
-  [key: string]: unknown;
+export interface HealthReadinessResult {
+  status: string;
+  info?: Record<string, { status: string; message?: string }>;
+  error?: Record<string, { status: string; message?: string }>;
+  details?: Record<string, { status: string; message?: string }>;
 }
 
-export interface OperationalAlert {
-  [key: string]: unknown;
+function healthProbeUrl(path: "/health/liveness" | "/health/readiness"): string {
+  if (!API_BASE_URL) {
+    throw new ApiError(0, "NEXT_PUBLIC_API_URL belum dikonfigurasi.");
+  }
+  return new URL(path, API_BASE_URL).toString();
+}
+
+async function fetchHealthProbe<T>(path: "/health/liveness" | "/health/readiness"): Promise<T> {
+  const url = healthProbeUrl(path);
+  const res = await fetch(url, { method: "GET", headers: { Accept: "application/json" } });
+  const body = (await res.json().catch(() => ({}))) as { data?: T } & T;
+  if (!res.ok) {
+    throw new ApiError(res.status, `Health probe ${path} gagal (${res.status}).`);
+  }
+  return (body && typeof body === "object" && "data" in body && body.data ? body.data : body) as T;
 }
 
 export const systemService = {
   async listSettings(params?: {
     page?: number;
     limit?: number;
+    search?: string;
   }): Promise<{
     data: BackendSystemSetting[];
     meta?: { page: number; limit: number; total: number; totalPages: number };
@@ -59,6 +70,7 @@ export const systemService = {
     const qs = new URLSearchParams();
     if (params?.page) qs.set("page", String(params.page));
     if (params?.limit) qs.set("limit", String(params.limit));
+    if (params?.search?.trim()) qs.set("search", params.search.trim());
     const query = qs.toString();
     const res = await apiClient.getPaged<BackendSystemSetting[]>(
       `/admin/settings${query ? `?${query}` : ""}`
@@ -78,7 +90,7 @@ export const systemService = {
 
   async updateSetting(
     key: string,
-    input: { setting_value: unknown; version?: string }
+    input: { setting_value: unknown; version?: string; effective_at?: string }
   ): Promise<BackendSystemSetting> {
     return apiClient.put<BackendSystemSetting>(
       `/admin/settings/${encodeURIComponent(key)}`,
@@ -94,18 +106,11 @@ export const systemService = {
     return apiClient.post("/admin/settings/reset-defaults", {});
   },
 
-  /** Metrik internal aplikasi (SYSTEM_ADMIN / HSE_MANAGER). */
-  async getMetrics(): Promise<MetricPoint[]> {
-    return apiClient.get<MetricPoint[]>("/metrics/json");
+  async getLiveness(): Promise<HealthLivenessResult> {
+    return fetchHealthProbe<HealthLivenessResult>("/health/liveness");
   },
 
-  /** Status worker antrean (SYSTEM_ADMIN / HSE_MANAGER). */
-  async getQueueStatus(): Promise<WorkerStatus> {
-    return apiClient.get<WorkerStatus>("/metrics/queue");
-  },
-
-  /** Alert operasional yang sudah dievaluasi (SYSTEM_ADMIN / HSE_MANAGER). */
-  async getAlerts(): Promise<OperationalAlert[]> {
-    return apiClient.get<OperationalAlert[]>("/metrics/alerts");
+  async getReadiness(): Promise<HealthReadinessResult> {
+    return fetchHealthProbe<HealthReadinessResult>("/health/readiness");
   },
 };

@@ -117,6 +117,7 @@ export function OhReviewWorkspace() {
           cycle.employeeNo,
           cycle.mcuNumber,
           cycle.siteName,
+          cycle.companyName ?? "",
         ]
           .join(" ")
           .toLowerCase();
@@ -283,11 +284,6 @@ export function OhReviewWorkspace() {
               helper="Penanda perburukan hanya tampil bila API mengirim flag perbandingan."
             />
           </div>
-
-          <p className="text-xs text-muted-foreground">
-            Filter perusahaan tidak ditampilkan: kontrak siklus MCU tidak mengirim field perusahaan
-            pada respons API.
-          </p>
         </CardContent>
       </Card>
 
@@ -349,7 +345,9 @@ export function OhReviewWorkspace() {
                         {cycle.mcuNumber} · {cycle.mcuTypeLabel} · {formatDate(cycle.examinationDate)}
                       </p>
                       <p className="mt-1 text-xs text-muted-foreground">
-                        {cycle.employeeNo || "NIP belum tersedia"} · {cycle.siteName || "Site belum tersedia"}
+                        {cycle.employeeNo || "NIP belum tersedia"} ·{" "}
+                        {cycle.companyName ? `${cycle.companyName} · ` : ""}
+                        {cycle.siteName || "Site belum tersedia"}
                       </p>
                       {cycle.worsening && (
                         <Badge variant="danger" className="mt-2">
@@ -385,6 +383,7 @@ export function OhReviewWorkspace() {
                       { label: "Nama pekerja", value: selected.patientName },
                       { label: "MRN", value: selected.medicalRecordNo || "—" },
                       { label: "Nomor pekerja", value: selected.employeeNo || "—" },
+                      { label: "Perusahaan", value: selected.companyName || "—" },
                       { label: "Site", value: selected.siteName || "—" },
                       { label: "Jenis MCU", value: selected.mcuTypeLabel },
                       { label: "Tanggal pemeriksaan", value: formatDate(selected.examinationDate) },

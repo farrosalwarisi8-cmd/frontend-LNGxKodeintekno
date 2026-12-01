@@ -65,7 +65,24 @@ export function RestrictionAcknowledgementSection() {
         .list({ page: 1, limit: 100 })
         .then((res) => {
           if (!alive) return;
-          setRestrictions(extractRestrictions(res.data ?? []));
+          const cycles = res.data ?? [];
+          setRestrictions(extractRestrictions(cycles));
+          // Hydrate persisted acknowledgements directly from DB response
+          const hydrated: Record<string, AckSessionState> = {};
+          for (const cycle of cycles) {
+            for (const r of cycle.ftw_assessment?.restrictions ?? []) {
+              const latestAck = r.acknowledgements?.[0];
+              if (latestAck) {
+                hydrated[r.id] = {
+                  state: "acknowledged",
+                  acknowledgementId: latestAck.id ?? null,
+                  acknowledgedAt: latestAck.acknowledged_at ?? null,
+                  error: null,
+                };
+              }
+            }
+          }
+          setSessions((prev) => ({ ...hydrated, ...prev }));
           setLoadError(null);
         })
         .catch((e: unknown) => {

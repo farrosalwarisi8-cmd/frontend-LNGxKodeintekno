@@ -1,16 +1,5 @@
 "use client";
 
-/**
- * Emergency Mode — pemantau status sinkronisasi darurat:
- *   GET /api/v1/sync/conflicts?deviceId=     (konflik yang menunggu resolusi)
- *   GET /api/v1/metrics/queue                (SYSTEM_ADMIN, HSE_MANAGER)
- *   GET /api/v1/metrics/alerts               (SYSTEM_ADMIN, HSE_MANAGER)
- *
- * Halaman `/emergency` adalah antarmuka operasi darurat (input antrian
- * offline); halaman ini memantau kesehatan jalur sinkronisasi dari sisi
- * backend, termasuk konflik dan antrean worker.
- */
-
 import { Can } from "@/components/can";
 import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
@@ -20,15 +9,19 @@ import { Button } from "@/shared/components/design-system/button";
 import { Skeleton } from "@/shared/components/design-system/skeleton";
 import { EmptyState } from "@/shared/components/design-system/empty-state";
 import { ErrorState } from "@/shared/components/design-system/error-state";
-import { formatDate } from "@/lib/format";
+import { formatDate, formatDateTime } from "@/lib/format";
 import { syncService, type SyncConflict } from "@/lib/services/sync.service";
-import { systemService } from "@/lib/services/system.service";
+import {
+  systemService,
+  type HealthLivenessResult,
+  type HealthReadinessResult,
+} from "@/lib/services/system.service";
 import {
   AlertTriangle,
   ArrowLeft,
   RefreshCw,
   Server,
-  ShieldAlert,
+  Activity,
   CheckCircle,
 } from "lucide-react";
 
@@ -37,10 +30,10 @@ export default function EmergencyDetailPage() {
   const [loadingConflicts, setLoadingConflicts] = useState(true);
   const [conflictError, setConflictError] = useState<string | null>(null);
 
-  const [queue, setQueue] = useState<Record<string, unknown> | null>(null);
-  const [alerts, setAlerts] = useState<unknown[]>([]);
-  const [obsError, setObsError] = useState<string | null>(null);
-  const [loadingObs, setLoadingObs] = useState(true);
+  const [liveness, setLiveness] = useState<HealthLivenessResult | null>(null);
+  const [readiness, setReadiness] = useState<HealthReadinessResult | null>(null);
+  const [healthError, setHealthError] = useState<string | null>(null);
+  const [loadingHealth, setLoadingHealth] = useState(true);
 
   const loadConflicts = useCallback(async () => {
     setLoadingConflicts(true);
@@ -57,34 +50,38 @@ export default function EmergencyDetailPage() {
     }
   }, []);
 
-  const loadObservability = useCallback(async () => {
-    setLoadingObs(true);
-    setObsError(null);
-    const [queueRes, alertsRes] = await Promise.allSettled([
-      systemService.getQueueStatus(),
-      systemService.getAlerts(),
+  const loadHealth = useCallback(async () => {
+    setLoadingHealth(true);
+    setHealthError(null);
+    const [liveRes, readyRes] = await Promise.allSettled([
+      systemService.getLiveness(),
+      systemService.getReadiness(),
     ]);
-    if (queueRes.status === "fulfilled") setQueue(queueRes.value);
-    if (alertsRes.status === "fulfilled") setAlerts(alertsRes.value ?? []);
-    if (queueRes.status === "rejected" && alertsRes.status === "rejected") {
-      setObsError("Status antrean dan alert hanya untuk System Admin / HSE Manager.");
+    if (liveRes.status === "fulfilled") setLiveness(liveRes.value);
+    if (readyRes.status === "fulfilled") setReadiness(readyRes.value);
+    if (liveRes.status === "rejected" && readyRes.status === "rejected") {
+      setHealthError("Health probe backend tidak dapat dijangkau.");
     }
-    setLoadingObs(false);
+    setLoadingHealth(false);
   }, []);
 
   useEffect(() => {
-    // Defer agar setState tidak dipanggil sinkron di dalam effect
-    // (react-hooks/set-state-in-effect), konsisten dengan halaman lain.
     const timer = setTimeout(() => {
       void loadConflicts();
-      void loadObservability();
+      void loadHealth();
     }, 0);
     return () => clearTimeout(timer);
-  }, [loadConflicts, loadObservability]);
+  }, [loadConflicts, loadHealth]);
 
   const openConflicts = conflicts.filter(
     (c) => (c.status ?? "CONFLICT").toUpperCase() === "CONFLICT"
   );
+
+  const dbStatus =
+    readiness?.info?.database?.status ??
+    readiness?.details?.database?.status ??
+    readiness?.error?.database?.status ??
+    "—";
 
   return (
     <div className="space-y-4">
@@ -101,7 +98,7 @@ export default function EmergencyDetailPage() {
               Pemantau Mode Darurat
             </h1>
             <p className="text-sm text-muted-foreground">
-              Kesehatan jalur sinkronisasi offline: konflik, antrean worker, dan alert
+              Kesehatan jalur sinkronisasi offline: konflik, liveness API, dan kesiapan database
             </p>
           </div>
         </div>
@@ -109,12 +106,12 @@ export default function EmergencyDetailPage() {
           variant="outline"
           onClick={() => {
             void loadConflicts();
-            void loadObservability();
+            void loadHealth();
           }}
-          disabled={loadingConflicts || loadingObs}
+          disabled={loadingConflicts || loadingHealth}
         >
           <RefreshCw
-            className={`size-4 ${loadingConflicts || loadingObs ? "animate-spin" : ""}`}
+            className={`size-4 ${loadingConflicts || loadingHealth ? "animate-spin" : ""}`}
           />
           Muat Ulang
         </Button>
@@ -138,9 +135,7 @@ export default function EmergencyDetailPage() {
               )}
             </div>
             <div>
-              <p className="text-xl font-semibold text-foreground">
-                {openConflicts.length}
-              </p>
+              <p className="text-xl font-semibold text-foreground">{openConflicts.length}</p>
               <p className="text-xs text-muted-foreground">Konflik Terbuka</p>
             </div>
           </CardContent>
@@ -148,13 +143,13 @@ export default function EmergencyDetailPage() {
         <Card>
           <CardContent className="flex items-center gap-3 p-4">
             <div className="flex size-10 items-center justify-center rounded-xl bg-primary-soft text-primary-600">
-              <Server className="size-5" />
+              <Activity className="size-5" />
             </div>
             <div>
               <p className="text-xl font-semibold text-foreground">
-                {queue ? "Aktif" : "—"}
+                {liveness?.status ?? "—"}
               </p>
-              <p className="text-xs text-muted-foreground">Antrean Worker</p>
+              <p className="text-xs text-muted-foreground">Status API Server</p>
             </div>
           </CardContent>
         </Card>
@@ -162,16 +157,18 @@ export default function EmergencyDetailPage() {
           <CardContent className="flex items-center gap-3 p-4">
             <div
               className={`flex size-10 items-center justify-center rounded-xl ${
-                alerts.length > 0
-                  ? "bg-danger-100 text-danger-600"
-                  : "bg-success-100 text-success-600"
+                dbStatus === "up"
+                  ? "bg-success-100 text-success-600"
+                  : "bg-danger-100 text-danger-600"
               }`}
             >
-              <ShieldAlert className="size-5" />
+              <Server className="size-5" />
             </div>
             <div>
-              <p className="text-xl font-semibold text-foreground">{alerts.length}</p>
-              <p className="text-xs text-muted-foreground">Alert Operasional</p>
+              <p className="text-xl font-semibold text-foreground">
+                {String(dbStatus).toUpperCase()}
+              </p>
+              <p className="text-xs text-muted-foreground">Readiness Database</p>
             </div>
           </CardContent>
         </Card>
@@ -201,7 +198,7 @@ export default function EmergencyDetailPage() {
               <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
                 <div className="min-w-0 flex-1 space-y-1">
                   <div className="flex flex-wrap items-center gap-2">
-                    <Badge variant="warning">Konflik</Badge>
+                    <Badge variant="warning">{c.conflict_code ?? "Konflik"}</Badge>
                     <span className="text-sm font-medium text-foreground">
                       {c.offline_queue?.entity_type ?? "Entitas tidak dikenal"}
                     </span>
@@ -224,81 +221,46 @@ export default function EmergencyDetailPage() {
         </div>
       )}
 
-      {/* Status antrean & alert */}
-      <div className="grid gap-4 lg:grid-cols-2">
-        <Card className="p-4">
-          <div className="flex items-center gap-2">
-            <Server className="size-4 text-muted-foreground" />
-            <h3 className="text-sm font-semibold text-foreground">Status Antrean Worker</h3>
-          </div>
-          {loadingObs && <Skeleton className="mt-3 h-24 w-full" />}
-          {!loadingObs && !queue && (
-            <p className="mt-3 text-sm text-muted-foreground">
-              {obsError ?? "Status antrean tidak tersedia."}
-            </p>
-          )}
-          {!loadingObs && queue && (
-            <dl className="mt-3 space-y-1 text-xs">
-              {Object.entries(queue).map(([key, value]) => (
-                <div key={key} className="flex justify-between gap-2">
-                  <dt className="font-mono text-muted-foreground">{key}</dt>
-                  <dd className="font-medium text-foreground">
-                    {typeof value === "object" ? JSON.stringify(value) : String(value)}
-                  </dd>
-                </div>
-              ))}
-            </dl>
-          )}
-        </Card>
-
-        <Card className="p-4">
-          <div className="flex items-center gap-2">
-            <ShieldAlert className="size-4 text-muted-foreground" />
-            <h3 className="text-sm font-semibold text-foreground">
-              Alert Operasional ({alerts.length})
-            </h3>
-          </div>
-          {loadingObs && <Skeleton className="mt-3 h-24 w-full" />}
-          {!loadingObs && alerts.length === 0 && (
-            <p className="mt-3 text-sm text-muted-foreground">
-              {obsError ?? "Tidak ada alert aktif."}
-            </p>
-          )}
-          {!loadingObs && alerts.length > 0 && (
-            <ul className="mt-3 space-y-2 text-xs">
-              {alerts.map((alert, i) => {
-                const a = alert as Record<string, unknown>;
-                const severity = String(a.severity ?? "UNKNOWN");
-                const message = String(a.message ?? a.title ?? "Alert");
-                return (
-                  <li
-                    key={i}
-                    className="flex items-start justify-between gap-2 rounded-lg bg-muted px-3 py-2"
-                  >
-                    <span className="min-w-0 flex-1 text-foreground">{message}</span>
-                    <Badge
-                      variant={
-                        severity === "CRITICAL" || severity === "HIGH"
-                          ? "danger"
-                          : severity === "MEDIUM"
-                            ? "warning"
-                            : "default"
-                      }
-                    >
-                      {severity}
-                    </Badge>
-                  </li>
-                );
-              })}
-            </ul>
-          )}
-        </Card>
-      </div>
+      {/* Health probes detail */}
+      <Card className="p-4">
+        <div className="flex items-center gap-2">
+          <Server className="size-4 text-muted-foreground" />
+          <h3 className="text-sm font-semibold text-foreground">Detail Kesehatan Server</h3>
+        </div>
+        {loadingHealth && <Skeleton className="mt-3 h-20 w-full" />}
+        {!loadingHealth && healthError && !liveness && !readiness && (
+          <p className="mt-3 text-sm text-danger-600">{healthError}</p>
+        )}
+        {!loadingHealth && (liveness || readiness) && (
+          <dl className="mt-3 grid gap-2 text-xs sm:grid-cols-2">
+            <div className="flex justify-between rounded-lg bg-muted px-3 py-2">
+              <dt className="text-muted-foreground">Liveness</dt>
+              <dd className="font-medium text-foreground">{liveness?.status ?? "—"}</dd>
+            </div>
+            <div className="flex justify-between rounded-lg bg-muted px-3 py-2">
+              <dt className="text-muted-foreground">Uptime</dt>
+              <dd className="font-medium text-foreground">
+                {liveness ? `${Math.floor(liveness.uptime)} dtk` : "—"}
+              </dd>
+            </div>
+            <div className="flex justify-between rounded-lg bg-muted px-3 py-2">
+              <dt className="text-muted-foreground">Database</dt>
+              <dd className="font-medium text-foreground">{String(dbStatus).toUpperCase()}</dd>
+            </div>
+            <div className="flex justify-between rounded-lg bg-muted px-3 py-2">
+              <dt className="text-muted-foreground">Timestamp</dt>
+              <dd className="font-mono text-foreground">
+                {liveness?.timestamp ? formatDateTime(liveness.timestamp) : "—"}
+              </dd>
+            </div>
+          </dl>
+        )}
+      </Card>
 
       <Card className="p-4">
         <p className="text-xs text-muted-foreground">
-          Halaman ini memantau jalur sinkronisasi. Untuk mencatat data saat jaringan
-          terputus, gunakan{" "}
+          Halaman ini memantau jalur sinkronisasi. Untuk mencatat data saat jaringan terputus,
+          gunakan{" "}
           <Link href="/emergency" className="text-primary-600 underline">
             Mode Darurat
           </Link>

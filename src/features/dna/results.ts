@@ -8,17 +8,33 @@
  */
 import type { BackendDaResult, BackendDaTest } from "@/lib/services/da.service";
 
-/** Status tes D&A dari API. */
+/** Status tes D&A dari API (sesuai Prisma enum `DaTestStatus`). */
 export const DA_TEST_STATUSES = [
   "REGISTERED",
   "SAMPLE_COLLECTED",
+  "SCREENING_COMPLETED",
   "CONFIRMATION_PENDING",
   "FINALIZED",
-  "CANCELLED",
 ] as const;
 
 /** Hasil screening dari API (NEGATIVE / NON_NEGATIVE). */
 export const SCREENING_RESULTS = ["NEGATIVE", "NON_NEGATIVE"] as const;
+
+/**
+ * Ambil hasil D&A terbaru dari daftar `results[]` backend.
+ * Karena setiap `POST /da/tests/:id/results` menambah baris baru,
+ * utamakan baris yang sudah `confirmed === true`, atau baris terakhir.
+ */
+export function latestDaResult(
+  test: BackendDaTest | null | undefined
+): BackendDaResult | null {
+  const results = test?.results;
+  if (!results || results.length === 0) return null;
+  for (let i = results.length - 1; i >= 0; i -= 1) {
+    if (results[i]?.confirmed === true) return results[i];
+  }
+  return results[results.length - 1] ?? null;
+}
 
 /**
  * Apakah hasil screening memerlukan confirmation test?
@@ -27,8 +43,12 @@ export const SCREENING_RESULTS = ["NEGATIVE", "NON_NEGATIVE"] as const;
  */
 export function requiresConfirmationTest(test: BackendDaTest | null | undefined): boolean {
   if (!test) return false;
-  if ((test.status ?? "").trim().toUpperCase() === "CONFIRMATION_PENDING") return true;
-  const screening = test.results?.[0]?.screening_result;
+  const normalizedStatus = (test.status ?? "").trim().toUpperCase();
+  if (normalizedStatus === "FINALIZED") return false;
+  if (normalizedStatus === "CONFIRMATION_PENDING") return true;
+  const latest = latestDaResult(test);
+  if (latest?.confirmed === true) return false;
+  const screening = latest?.screening_result;
   if (typeof screening === "string" && screening.trim().toUpperCase() === "NON_NEGATIVE") {
     return true;
   }

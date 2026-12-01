@@ -11,7 +11,8 @@ import {
   syncWorkHealthStatus,
   useSyncedModules,
 } from "@/lib/remote-sync";
-import { encounterService } from "@/lib/services/encounter.service";
+import { encounterService, type BackendEncounter } from "@/lib/services/encounter.service";
+import { integrationService, type SatuSehatFhirBundle } from "@/lib/services/integration.service";
 import { patientService } from "@/lib/services/patient.service";
 import type { ClinicVisit } from "@/lib/types";
 import { Card } from "@/shared/components/design-system/card";
@@ -30,7 +31,9 @@ import {
 } from "@/features/medical-records/soap-draft";
 import { formatDate } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
-import { Search, FileText, Lock, History, CheckCircle } from "lucide-react";
+import { Search, FileText, Lock, History, CheckCircle, Eye, Send } from "lucide-react";
+
+const LOCKED_STATUSES = new Set(["LOCKED", "FINAL", "AMENDED", "VOID"]);
 
 export default function MedicalRecordsPage() {
   const { t: translate } = useI18n();
@@ -73,6 +76,17 @@ export default function MedicalRecordsPage() {
   const [diagnosisNote, setDiagnosisNote] = useState("");
   const [treatment, setTreatment] = useState("");
   const [doctorNote, setDoctorNote] = useState("");
+  const [discoveredIcd10, setDiscoveredIcd10] = useState<Record<string, { id: string; code: string; description: string }>>({});
+
+  // Detail Encounter + SATUSEHAT FHIR R4 Preview & Submit
+  const [detailOpen, setDetailOpen] = useState(false);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailEncounter, setDetailEncounter] = useState<BackendEncounter | null>(null);
+  const [detailError, setDetailError] = useState<string | null>(null);
+  const [fhirBundle, setFhirBundle] = useState<SatuSehatFhirBundle | null>(null);
+  const [fhirLoading, setFhirLoading] = useState(false);
+  const [fhirSubmitMsg, setFhirSubmitMsg] = useState<string | null>(null);
+  const [fhirError, setFhirError] = useState<string | null>(null);
 
   const filtered = visits.filter((v) => {
     const emp = employees.find((e) => e.id === v.employeeId);
@@ -184,9 +198,10 @@ export default function MedicalRecordsPage() {
     visitId: string,
     enc: { id: string; status?: string; locked_at?: string | null }
   ) => {
+    const isEncLocked = LOCKED_STATUSES.has(String(enc.status ?? "").toUpperCase());
     updateVisit(visitId, {
       encounterId: enc.id,
-      recordStatus: String(enc.status ?? "").toUpperCase() === "LOCKED" ? "LOCKED" : "DRAFT",
+      recordStatus: isEncLocked ? "LOCKED" : "DRAFT",
       lockedAt: enc.locked_at ?? undefined,
     });
   };
@@ -227,13 +242,77 @@ export default function MedicalRecordsPage() {
     return enc.id;
   };
 
-  const soapPayload = () => ({
-    subjective: soapData.subjective || undefined,
-    objective: soapData.objective || undefined,
-    assessment: diagnosisNote || undefined,
-    plan: treatment || undefined,
-    primaryIcd10: diagnoses.find((d) => d.id === selectedDiagnoses[0])?.code,
-  });
+  const resolveIcd10Code = (id: string): string | undefined =>
+    diagnoses.find((d) => d.id === id)?.code ?? discoveredIcd10[id]?.code ?? (id.includes(".") || /^[A-Z]\d{2}/i.test(id) ? id : undefined);
+
+  const soapPayload = () => {
+    const codes = selectedDiagnoses
+      .map(resolveIcd10Code)
+      .filter((c): c is string => Boolean(c));
+    return {
+      subjective: soapData.subjective || undefined,
+      objective: soapData.objective || undefined,
+      assessment: diagnosisNote || undefined,
+      plan: treatment || undefined,
+      primaryIcd10: codes[0],
+      secondaryIcd10Codes: codes.length > 1 ? codes.slice(1) : undefined,
+    };
+  };
+
+  const openEncounterDetail = async (v: ClinicVisit) => {
+    const encId = v.encounterId ?? (await resolveEncounter(v, false).catch(() => null));
+    setDetailOpen(true);
+    setDetailEncounter(null);
+    setDetailError(null);
+    setFhirBundle(null);
+    setFhirSubmitMsg(null);
+    setFhirError(null);
+    if (!encId) {
+      setDetailError("Kunjungan ini belum memiliki encounter klinis di backend.");
+      return;
+    }
+    setDetailLoading(true);
+    try {
+      setDetailEncounter(await encounterService.getEncounter(encId));
+    } catch (e) {
+      setDetailError(e instanceof Error ? e.message : "Gagal memuat detail encounter.");
+    } finally {
+      setDetailLoading(false);
+    }
+  };
+
+  const handlePreviewFhir = async (encounterId: string) => {
+    setFhirLoading(true);
+    setFhirError(null);
+    setFhirSubmitMsg(null);
+    try {
+      setFhirBundle(await integrationService.getSatusehatFhirEncounter(encounterId));
+    } catch (e) {
+      setFhirError(e instanceof Error ? e.message : "Gagal memuat bundle FHIR R4.");
+    } finally {
+      setFhirLoading(false);
+    }
+  };
+
+  const handleSubmitSatusehat = async (encounterId: string) => {
+    setFhirLoading(true);
+    setFhirError(null);
+    setFhirSubmitMsg(null);
+    try {
+      const res = await integrationService.submitSatusehatEncounter(encounterId);
+      setFhirSubmitMsg(
+        res.message ?? `Encounter berhasil dikirim ke SATUSEHAT (${res.status ?? "SUBMITTED"}).`
+      );
+    } catch (e) {
+      setFhirError(
+        e instanceof Error
+          ? e.message
+          : "Gagal mengirim ke SATUSEHAT (pastikan kredensial Kemenkes terkonfigurasi)."
+      );
+    } finally {
+      setFhirLoading(false);
+    }
+  };
 
   /** PUT /clinic/encounters/:id/soap — melempar bila backend menolak (mis. LOCKED). */
   const persistSoap = async (v: ClinicVisit): Promise<string> => {
@@ -336,8 +415,11 @@ export default function MedicalRecordsPage() {
     try {
       const encounterId = await persistSoap(v);
       const locked = await encounterService.finalize(encounterId);
-      const recordStatus: NonNullable<ClinicVisit["recordStatus"]> =
-        String(locked?.status ?? "LOCKED").toUpperCase() === "LOCKED" ? "LOCKED" : "DRAFT";
+      const recordStatus: NonNullable<ClinicVisit["recordStatus"]> = LOCKED_STATUSES.has(
+        String(locked?.status ?? "LOCKED").toUpperCase()
+      )
+        ? "LOCKED"
+        : "DRAFT";
       updateVisit(v.id, {
         ...localSoapPatch(),
         recordStatus,
@@ -429,6 +511,10 @@ export default function MedicalRecordsPage() {
                       {v.status}
                     </Badge>
                   )}
+                  <Button size="sm" variant="ghost" onClick={() => void openEncounterDetail(v)}>
+                    <Eye className="size-3.5" />
+                    Detail
+                  </Button>
                   <Can action="visits.edit-soap">
                     <Button size="sm" variant="outline" onClick={() => openSOAP(v.id)}>
                       {v.recordStatus === "LOCKED" ? (
@@ -611,19 +697,23 @@ export default function MedicalRecordsPage() {
               {/* Pencarian ICD-10 cepat (kode maupun nama) — bukan daftar gulir. */}
               <Icd10Search
                 options={diagnoses.map((d) => ({ id: d.id, code: d.code, description: d.description }))}
-                onSelect={(id) =>
-                  setSelectedDiagnoses((prev) => (prev.includes(id) ? prev : [...prev, id]))
-                }
+                onSelect={(id, opt) => {
+                  if (opt) {
+                    setDiscoveredIcd10((prev) => ({ ...prev, [id]: opt }));
+                  }
+                  setSelectedDiagnoses((prev) => (prev.includes(id) ? prev : [...prev, id]));
+                }}
                 disabled={isLocked}
               />
               {selectedDiagnoses.length > 0 && (
                 <div className="flex flex-wrap gap-1">
-                  {selectedDiagnoses.map((id) => {
-                    const d = diagnoses.find((diag) => diag.id === id);
+                  {selectedDiagnoses.map((id, idx) => {
+                    const d = diagnoses.find((diag) => diag.id === id) ?? discoveredIcd10[id];
+                    const codeLabel = d?.code ?? id;
                     return (
                       <Badge
                         key={id}
-                        variant="info"
+                        variant={idx === 0 ? "info" : "outline"}
                         className={
                           isLocked
                             ? ""
@@ -631,7 +721,7 @@ export default function MedicalRecordsPage() {
                         }
                         role={isLocked ? undefined : "button"}
                         tabIndex={isLocked ? undefined : 0}
-                        aria-label={isLocked ? undefined : `Hapus diagnosis ${d?.code ?? ""}`}
+                        aria-label={isLocked ? undefined : `Hapus diagnosis ${codeLabel}`}
                         onClick={
                           isLocked
                             ? undefined
@@ -648,7 +738,7 @@ export default function MedicalRecordsPage() {
                               }
                         }
                       >
-                        {d?.code}
+                        {idx === 0 ? `Primer: ${codeLabel}` : `Sekunder: ${codeLabel}`}
                         {!isLocked && " ✕"}
                       </Badge>
                     );
@@ -718,6 +808,128 @@ export default function MedicalRecordsPage() {
               </Can>
             )}
           </div>
+        </div>
+      </Modal>
+
+      <Modal
+        open={detailOpen}
+        onClose={() => setDetailOpen(false)}
+        title="Detail Encounter & SATUSEHAT FHIR R4"
+        size="lg"
+      >
+        <div className="space-y-4 text-sm">
+          {detailLoading && <p className="text-muted-foreground">Memuat detail encounter...</p>}
+          {!detailLoading && detailError && (
+            <div className="rounded-xl bg-danger-50 p-3 text-danger-700">{detailError}</div>
+          )}
+          {!detailLoading && detailEncounter && (
+            <>
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-muted p-3">
+                <div>
+                  <p className="font-semibold text-foreground">
+                    {detailEncounter.patient?.full_name ?? "Pasien"} (
+                    {detailEncounter.patient?.medical_record_no ?? "—"})
+                  </p>
+                  <p className="text-xs text-muted-foreground">
+                    ID: {detailEncounter.id} · Tipe: {detailEncounter.encounter_type ?? "OUTPATIENT"}
+                  </p>
+                </div>
+                <Badge
+                  variant={
+                    LOCKED_STATUSES.has(String(detailEncounter.status).toUpperCase())
+                      ? "success"
+                      : "warning"
+                  }
+                >
+                  {detailEncounter.status}
+                </Badge>
+              </div>
+
+              {detailEncounter.vital_sign && (
+                <div className="rounded-xl border border-border p-3">
+                  <p className="mb-2 text-xs font-semibold uppercase text-muted-foreground">
+                    Tanda-Tanda Vital
+                  </p>
+                  <div className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-4">
+                    <div>
+                      TD: {detailEncounter.vital_sign.systolic_bp ?? "—"}/
+                      {detailEncounter.vital_sign.diastolic_bp ?? "—"} mmHg
+                    </div>
+                    <div>Nadi: {detailEncounter.vital_sign.pulse ?? "—"} bpm</div>
+                    <div>Suhu: {detailEncounter.vital_sign.temperature ?? "—"} °C</div>
+                    <div>SpO2: {detailEncounter.vital_sign.spo2 ?? "—"} %</div>
+                    <div>TB: {detailEncounter.vital_sign.height_cm ?? "—"} cm</div>
+                    <div>BB: {detailEncounter.vital_sign.weight_kg ?? "—"} kg</div>
+                    <div>BMI: {detailEncounter.vital_sign.bmi ?? "—"}</div>
+                  </div>
+                </div>
+              )}
+
+              {detailEncounter.soap_note && (
+                <div className="rounded-xl border border-border p-3 space-y-1 text-xs">
+                  <p className="font-semibold uppercase text-muted-foreground">Catatan SOAP</p>
+                  <p><strong>S:</strong> {detailEncounter.soap_note.subjective ?? "—"}</p>
+                  <p><strong>O:</strong> {detailEncounter.soap_note.objective ?? "—"}</p>
+                  <p><strong>A:</strong> {detailEncounter.soap_note.assessment ?? "—"}</p>
+                  <p><strong>P:</strong> {detailEncounter.soap_note.plan ?? "—"}</p>
+                </div>
+              )}
+
+              {detailEncounter.diagnoses && detailEncounter.diagnoses.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {detailEncounter.diagnoses.map((d) => (
+                    <Badge key={d.id} variant={d.diagnosis_type === "PRIMARY" ? "info" : "outline"}>
+                      {d.icd10?.code ?? "ICD"} — {d.icd10?.description ?? d.icd10?.name ?? ""}
+                    </Badge>
+                  ))}
+                </div>
+              )}
+
+              {LOCKED_STATUSES.has(String(detailEncounter.status).toUpperCase()) && (
+                <div className="space-y-3 rounded-xl border border-border p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-xs font-semibold uppercase text-muted-foreground">
+                      Interoperabilitas SATUSEHAT (HL7 FHIR R4)
+                    </p>
+                    <div className="flex gap-2">
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        loading={fhirLoading}
+                        onClick={() => void handlePreviewFhir(detailEncounter.id)}
+                      >
+                        <FileText className="size-3.5" />
+                        Preview Bundle FHIR R4
+                      </Button>
+                      <Button
+                        size="sm"
+                        loading={fhirLoading}
+                        onClick={() => void handleSubmitSatusehat(detailEncounter.id)}
+                      >
+                        <Send className="size-3.5" />
+                        Kirim ke SATUSEHAT
+                      </Button>
+                    </div>
+                  </div>
+                  {fhirSubmitMsg && (
+                    <div className="rounded-lg bg-success-50 p-2 text-xs text-success-700">
+                      {fhirSubmitMsg}
+                    </div>
+                  )}
+                  {fhirError && (
+                    <div className="rounded-lg bg-danger-50 p-2 text-xs text-danger-700">
+                      {fhirError}
+                    </div>
+                  )}
+                  {fhirBundle && (
+                    <pre className="max-h-64 overflow-auto rounded-lg bg-muted p-2 font-mono text-[11px] text-muted-foreground">
+                      {JSON.stringify(fhirBundle, null, 2)}
+                    </pre>
+                  )}
+                </div>
+              )}
+            </>
+          )}
         </div>
       </Modal>
     </div>

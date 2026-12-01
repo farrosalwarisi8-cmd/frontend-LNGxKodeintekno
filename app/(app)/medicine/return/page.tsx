@@ -79,32 +79,16 @@ export default function ReturnMedicinePage() {
       return;
     }
 
-    // Riwayat direkonstruksi dari dispensing sesi ini (backend belum
-    // mengekspos GET /pharmacy/dispensing/history) — kegagalan di sini
-    // tidak menggagalkan inventory yang sudah dimuat di atas.
+    // Riwayat dispensing persisten dari backend (GET /pharmacy/dispensing/history)
     let historyData: DispensingHistoryItem[] = [];
     try {
-      historyData = await pharmacyService.getDispensingHistory();
+      historyData = await pharmacyService.getDispensingHistory(siteId);
     } catch (e) {
       setError(e instanceof Error ? e.message : translate("ret.historyError"));
       setLoading(false);
       return;
     }
-    // Fase 4 — snapshot inventory sudah site-scoped ( ?siteId= ). Baris
-    // riwayat dibuang bila batch-nya tidak termasuk inventory site aktif
-    // (fail-closed: tanpa info site di baris -> dianggap luar scope).
-    const scopedInventoryIds = new Set(inventoryData.map((i) => i.id));
-    const scopedHistory = siteId
-        ? historyData.filter((d) => {
-            const items = d.dispensing_items ?? [];
-            if (items.length === 0) return false;
-            return items.every((it) => {
-              const invId = it.stock_batch?.inventory_item_id;
-              return invId ? scopedInventoryIds.has(invId) : false;
-            });
-          })
-        : historyData;
-    setHistory(scopedHistory);
+    setHistory(historyData);
     setLoading(false);
   }, [translate]);
 
@@ -160,7 +144,9 @@ export default function ReturnMedicinePage() {
       const entries = diffStockLedger(stockSnapshot, newInventory, "RETURN");
       setLedgerEntries((prev) => [...entries, ...prev]);
       setStockSnapshot(newInventory);
-      const newHistory = await pharmacyService.getDispensingHistory().catch(() => [] as DispensingHistoryItem[]);
+      const newHistory = await pharmacyService
+        .getDispensingHistory(activeSiteId)
+        .catch(() => [] as DispensingHistoryItem[]);
       setHistory(newHistory);
 
       setShowReturnModal(false);

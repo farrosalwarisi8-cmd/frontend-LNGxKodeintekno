@@ -1,7 +1,7 @@
-import { apiClient } from "@/lib/api-client";
+import { apiClient, type PageMeta } from "@/lib/api-client";
 
 /**
- * Modul 4 — Visitor Waiver (pesan/profil pengunjung offshore).
+ * Modul 4 — Visitor Waiver (pengunjung offshore / tamu).
  * Endpoint backend (Domain 4):
  *   POST /api/v1/mcu/visitor-waivers
  *   GET  /api/v1/mcu/visitor-waivers?status=&search=&page=&limit=
@@ -13,7 +13,7 @@ import { apiClient } from "@/lib/api-client";
 export interface BackendVisitorWaiver {
   id: string;
   visitor_name: string;
-  email: string;
+  email?: string;
   company?: string | null;
   purpose: string;
   deviation?: string | null;
@@ -29,7 +29,19 @@ export interface BackendVisitorWaiver {
   revoked_at?: string | null;
   created_at?: string;
   patient_id?: string | null;
-  /** Status verifikasi email (token) bila backend menyertakannya. */
+  patient?: {
+    id?: string;
+    full_name?: string;
+    medical_record_no?: string;
+  } | null;
+  waiver_consent?: {
+    id?: string;
+    email?: string;
+    token_hash?: string;
+    approved_at?: string | null;
+    ip_hash?: string | null;
+  } | null;
+  /** Kompatibilitas lama */
   consent?: {
     id?: string;
     email?: string;
@@ -53,6 +65,34 @@ export interface CreateVisitorWaiverInput {
   patientId?: string;
 }
 
+export interface CreateVisitorWaiverResponse {
+  id: string;
+  visitorName: string;
+  email: string;
+  status: string;
+  validUntil?: string;
+  verificationToken?: string;
+  message?: string;
+}
+
+export interface VerifyVisitorWaiverResponse {
+  status: "SUCCESS" | "EXPIRED" | string;
+  waiverStatus?: string;
+  message?: string;
+  waiver?: {
+    id?: string;
+    visitorName?: string;
+    purpose?: string;
+    deviation?: string | null;
+    medication?: string | null;
+    exposureRisk?: string | null;
+    healthDeclaration?: string | null;
+    status?: string;
+    validUntil?: string | null;
+    consentStatus?: string;
+  };
+}
+
 export const visitorWaiverService = {
   async list(params?: {
     status?: string;
@@ -61,7 +101,7 @@ export const visitorWaiverService = {
     limit?: number;
   }): Promise<{
     data: BackendVisitorWaiver[];
-    meta?: { page: number; limit: number; total: number; totalPages: number };
+    meta?: PageMeta;
   }> {
     const qs = new URLSearchParams();
     if (params?.status) qs.set("status", params.status);
@@ -79,14 +119,10 @@ export const visitorWaiverService = {
     return apiClient.get<BackendVisitorWaiver>(`/mcu/visitor-waivers/${id}`);
   },
 
-  async create(input: CreateVisitorWaiverInput): Promise<BackendVisitorWaiver> {
-    return apiClient.post<BackendVisitorWaiver>("/mcu/visitor-waivers", input);
+  async create(input: CreateVisitorWaiverInput): Promise<CreateVisitorWaiverResponse> {
+    return apiClient.post<CreateVisitorWaiverResponse>("/mcu/visitor-waivers", input);
   },
 
-  /**
-   * Keputusan dokter/HSE — enum backend `APPROVE | REJECT`
-   * (BERBEDA dari `/waivers/:id/decision` yang memakai APPROVED | REJECTED).
-   */
   async decide(
     id: string,
     decision: "APPROVE" | "REJECT",
@@ -101,8 +137,8 @@ export const visitorWaiverService = {
   async verifyPublic(
     token: string,
     action: "VIEW" | "APPROVED" | "REJECTED"
-  ): Promise<{ valid: boolean; status?: string; message?: string }> {
-    return apiClient.post<{ valid: boolean; status?: string; message?: string }>(
+  ): Promise<VerifyVisitorWaiverResponse> {
+    return apiClient.post<VerifyVisitorWaiverResponse>(
       "/public/visitor-waivers/verify",
       { token, action }
     );

@@ -10,12 +10,41 @@ import { apiClient } from "@/lib/api-client";
  *   POST /api/v1/admin/escalation/run-check
  */
 
+export type NotificationChannel =
+  | "EMAIL"
+  | "SMS"
+  | "WHATSAPP"
+  | "IN_APP_WEBSOCKET";
+
+export const NOTIFICATION_CHANNELS: readonly NotificationChannel[] = [
+  "EMAIL",
+  "SMS",
+  "WHATSAPP",
+  "IN_APP_WEBSOCKET",
+] as const;
+
 export interface BackendNotificationTemplate {
   id?: string;
   code?: string;
-  channel?: string;
+  channel?: NotificationChannel | string;
   subject_template?: string;
   body_template?: string;
+}
+
+export interface EscalatedEventItem {
+  id?: string;
+  restriction_id?: string;
+  level?: number;
+  escalated_to?: string;
+  escalated_at?: string;
+  reason?: string;
+  [key: string]: unknown;
+}
+
+export interface EscalationCheckResult {
+  evaluatedCount?: number;
+  escalatedCount?: number;
+  escalatedEvents?: EscalatedEventItem[];
 }
 
 export interface BackendNotification {
@@ -47,17 +76,14 @@ export const notificationService = {
 
   async createTemplate(body: {
     code: string;
-    channel: string;
+    channel: NotificationChannel | string;
     subjectTemplate: string;
     bodyTemplate: string;
   }): Promise<unknown> {
     return apiClient.post("/admin/notification-templates", body);
   },
 
-  async runEscalationCheck(): Promise<{
-    evaluatedCount?: number;
-    escalatedCount?: number;
-  }> {
-    return apiClient.post("/admin/escalation/run-check");
+  async runEscalationCheck(): Promise<EscalationCheckResult> {
+    return apiClient.post<EscalationCheckResult>("/admin/escalation/run-check");
   },
 };

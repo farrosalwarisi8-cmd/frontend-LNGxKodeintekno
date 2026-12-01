@@ -13,6 +13,7 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   diagnosticService,
+  extractLabResultsFromOrders,
   type BackendLabOrder,
   type BackendLabOrderItem,
   type BackendLabResult,
@@ -65,22 +66,20 @@ export function useLabWorkspace(): AsyncState<LabWorkspace> {
       if (cancelled) return;
       setLoading(true);
       setError(null);
-      const [orders, results] = await Promise.allSettled([
-        diagnosticService.listLabOrders(),
-        diagnosticService.listLabOrderResults(),
-      ]);
-      if (cancelled) return;
-      if (orders.status === "rejected") {
-        setError(toMessage(orders.reason, "Gagal memuat daftar order lab."));
+      try {
+        const orders = await diagnosticService.listLabOrders({ page: 1, limit: 100 });
+        if (cancelled) return;
+        setData({
+          orders,
+          results: extractLabResultsFromOrders(orders),
+        });
+      } catch (e) {
+        if (cancelled) return;
+        setError(toMessage(e, "Gagal memuat daftar order lab."));
         setData(null);
-        setLoading(false);
-        return;
+      } finally {
+        if (!cancelled) setLoading(false);
       }
-      setData({
-        orders: orders.value,
-        results: results.status === "fulfilled" ? results.value : [],
-      });
-      setLoading(false);
     }, 0);
     return () => {
       cancelled = true;

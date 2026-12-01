@@ -134,9 +134,10 @@ export default function DispensePage() {
     setMessage(null);
     try {
       const scope = await resolveScope();
+      const targetSiteId = useStore.getState().activeSiteId ?? scope.siteId;
       // Cakupan site apoteker — aksi lintas site ditolak di sini.
       const siteContext: PharmacySiteContext = {
-        siteId: scope.siteId,
+        siteId: targetSiteId,
         siteName: scope.siteName,
       };
       await resolvePharmacySiteScope(); // pastikan cakupan terverifikasi
@@ -154,7 +155,7 @@ export default function DispensePage() {
 
         const rec = await pharmacyService.recommendBatches(
           medicationId,
-          scope.siteId,
+          targetSiteId,
           qty,
           siteContext
         );
@@ -450,8 +451,18 @@ export default function DispensePage() {
                     {item.medication?.generic_name ?? item.medication_id}
                   </p>
                   <p className="text-xs text-muted-foreground">
-                    {item.medication?.strength ?? ""} {item.dosage ?? ""}
+                    {[
+                      item.medication?.strength,
+                      item.dose ?? item.dosage,
+                      item.frequency,
+                      item.route,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ") || "—"}
                   </p>
+                  {item.instruction && (
+                    <p className="text-xs text-muted-foreground">Instruksi: {item.instruction}</p>
+                  )}
                   {(() => {
                     const hint = hintFor(item.id);
                     if (!hint) return null;

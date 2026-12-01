@@ -38,6 +38,7 @@ Permission frontend adalah **proteksi UI/UX**. Otorisasi sebenarnya tetap milik 
 | `HSE_OFFICER` | `hse` |
 | `HSE_MANAGER` | `hse` |
 | `MANAGEMENT` | `manajemen` |
+| `COMPLIANCE_AUDITOR` | `admin` |
 
 ## 3. Matriks Permission (role × permission)
 
@@ -121,6 +122,7 @@ Permission route diambil dari `components/route-guard.tsx` (`ROUTE_PERMISSIONS`)
 | `/dna` | `view-dna` | — | ✓ | — | — | — | — | — | — | — | — | — |
 | `/emergency` | `view-emergency` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `/system-config` | `manage-system-config` | ✓ | — | — | — | — | — | — | — | — | — | — |
+| `/notifications-admin` | `manage-system-config` | ✓ | — | — | — | — | — | — | — | — | — | — |
 | `/api-keys` | `manage-api-keys` | ✓ | — | — | — | — | — | — | — | — | — | — |
 | `/tte` | `view-tte` | ✓ | — | — | — | — | ✓ | — | — | — | — | — |
 | `/emergency-detail` | `monitor-emergency` | ✓ | — | — | — | — | ✓ | — | — | — | — | — |

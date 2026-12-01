@@ -53,6 +53,12 @@ export type { BackendSignatureType };
 
 export type SignatureStatus = "PENDING" | "SIGNED" | "FAILED" | "EXPIRED" | "PROCESSING" | string;
 
+export interface SignatureStepUpOptions {
+  signerPassword?: string;
+  totpCode?: string;
+  reason?: string;
+}
+
 export interface SignatureRequest {
   id: string;
   document_id?: string;
@@ -69,6 +75,10 @@ export interface SignatureRequest {
   updated_at?: string;
   retry_count?: number;
   last_error?: string | null;
+  /** Disertakan backend untuk membedakan TTE PSrE tersertifikasi vs INTERNAL_PIN. */
+  isCertifiedPsre?: boolean;
+  verificationTier?: "CERTIFIED_PSRE" | "INTERNAL_NON_CERTIFIED" | string;
+  legalNotice?: string;
 }
 
 export interface SignatureAuditEntry {
@@ -92,6 +102,10 @@ export interface PublicVerifyResult {
   issuedAt?: string;
   signedAt?: string | null;
   certificateSerial?: string | null;
+  signatureType?: string;
+  isCertifiedPsre?: boolean;
+  verificationTier?: "CERTIFIED_PSRE" | "INTERNAL_NON_CERTIFIED" | string;
+  legalNotice?: string;
 }
 
 export interface BackendSignatureReq {
@@ -99,13 +113,25 @@ export interface BackendSignatureReq {
   status?: string;
   signature_type?: string;
   provider_code?: string | null;
+  requested_at?: string | null;
   completed_at?: string | null;
-  /** Serial sertifikat dari evidence PSrE (di-include backend). */
+  /** Serial sertifikat dari evidence (nested `evidence.certificate_serial` atau flat). */
   certificate_serial?: string | null;
+  evidence?: {
+    certificate_serial?: string | null;
+  } | null;
+}
+
+export interface BackendDocumentVersion {
+  version_no: number;
+  object_key?: string;
+  sha256_hash?: string | null;
 }
 
 export interface BackendDocument {
   id: string;
+  patient_id?: string | null;
+  source_id?: string | null;
   document_type?: string;
   title?: string;
   object_key?: string;
@@ -114,9 +140,9 @@ export interface BackendDocument {
   created_at?: string;
   updated_at?: string;
   locked_at?: string | null;
+  versions?: BackendDocumentVersion[];
   /**
    * Token QR verifikasi publik (include `qr_token` dari GET /documents).
-   * `token_hash` dipakai oleh halaman /verify/[token].
    */
   qr_token?: {
     token_hash?: string | null;
@@ -140,18 +166,18 @@ export const documentService = {
   },
 
   /**
-   * POST /signatures/request — satu-satunya endpoint request TTE yang terbukti
-   * ada (OpenAPI + live wiring). Body dibatasi pada field RequestSignatureDto:
-   * documentId, signatureType, providerCode.
+   * POST /signatures/request — satu-satunya endpoint request TTE backend.
+   * Body mengikuti RequestSignatureDto: documentId, signatureType, providerCode,
+   * serta kredensial step-up opsional (signerPassword / totpCode / reason)
+   * khusus untuk TTE Internal Sementara (`INTERNAL_PIN`).
    *
-   * Field PSP (request ID, account ID, file PDF, email/nama penanda tangan,
-   * callback URL) adalah komunikasi BACKEND → PROVIDER dan tidak pernah
-   * dikirim dari browser. Tidak ada secret yang masuk payload ini.
+   * Tidak ada kredensial provider eksternal yang dikirim dari browser.
    */
   async requestSignature(
     documentId: string,
     signatureType: string,
-    providerCode?: string
+    providerCode?: string,
+    stepUp?: SignatureStepUpOptions
   ): Promise<SignatureRequest> {
     if (!documentId) {
       throw new Error("Dokumen tidak tersedia. Permintaan tanda tangan dibatalkan.");
@@ -159,10 +185,22 @@ export const documentService = {
     if (!isBackendSignatureType(signatureType)) {
       throw new Error("Jenis tanda tangan tidak dikenali. Pilih jenis yang disediakan backend.");
     }
-    return apiClient.post<SignatureRequest>("/signatures/request", {
+    const payload: Record<string, unknown> = {
       documentId,
       signatureType,
       providerCode,
+    };
+    if (stepUp?.signerPassword) {
+      payload.signerPassword = stepUp.signerPassword;
+    }
+    if (stepUp?.totpCode) {
+      payload.totpCode = stepUp.totpCode;
+    }
+    if (stepUp?.reason) {
+      payload.reason = stepUp.reason;
+    }
+    return apiClient.post<SignatureRequest>("/signatures/request", payload, {
+      skipAuthRedirect: true,
     });
   },
 
@@ -188,15 +226,22 @@ export const documentService = {
         // Status tidak diisi default palsu; fallback UI = "tidak dikenali".
         status: (sig.status ?? "") as SignatureStatus,
         provider_code: sig.provider_code ?? undefined,
-        certificate_serial: sig.certificate_serial ?? null,
-        signed_hash: undefined,
+        certificate_serial:
+          sig.evidence?.certificate_serial ?? sig.certificate_serial ?? null,
+        signed_hash: doc.versions?.[0]?.sha256_hash ?? doc.sha256_hash ?? undefined,
         signed_at: sig.completed_at ?? null,
-        requested_at: undefined,
+        requested_at: sig.requested_at ?? undefined,
         expires_at: undefined,
-        created_at: undefined,
+        created_at: sig.requested_at ?? undefined,
         updated_at: undefined,
         retry_count: undefined,
         last_error: undefined,
+        isCertifiedPsre:
+          sig.signature_type === "CERTIFIED_PSRE"
+            ? true
+            : sig.signature_type === "INTERNAL_PIN"
+              ? false
+              : undefined,
       }))
     );
     if (params?.status) {
@@ -220,8 +265,10 @@ export const documentService = {
           signature_type: sig.signature_type,
           status: (sig.status ?? "") as SignatureStatus,
           provider_code: sig.provider_code ?? undefined,
-          certificate_serial: sig.certificate_serial ?? null,
+          certificate_serial:
+            sig.evidence?.certificate_serial ?? sig.certificate_serial ?? null,
           signed_at: sig.completed_at ?? null,
+          requested_at: sig.requested_at ?? undefined,
         };
       }
     }
@@ -303,6 +350,19 @@ export const documentService = {
       expiresIn: typeof res.expiresIn === "number" ? res.expiresIn : 3600,
       source: "backend",
     };
+  },
+
+  async revokeDocument(
+    documentId: string,
+    reason: string
+  ): Promise<{
+    documentId: string;
+    status: string;
+    qrRevoked: boolean;
+    reason: string;
+    revokedAt: string;
+  }> {
+    return apiClient.post(`/documents/${documentId}/revoke`, { reason });
   },
 
   /**

@@ -6,8 +6,16 @@ import { apiClient } from "@/lib/api-client";
  *   GET  /api/v1/reports/definitions
  *   POST /api/v1/reports/runs
  *   GET  /api/v1/reports/exports/:id/download
+ *   GET  /api/v1/reports/excel/clinic?startDate=&endDate=&siteId=
+ *   GET  /api/v1/reports/excel/mcu?startDate=&endDate=&siteId=
  *   GET  /api/v1/analytics/top-diseases?startDate=&endDate=&siteId=
  */
+
+export interface ExcelReportParams {
+  startDate?: string;
+  endDate?: string;
+  siteId?: string;
+}
 
 export interface ReportDefinition {
   id: string;
@@ -24,12 +32,14 @@ export interface ReportRunResult {
   exportId: string;
   format: string;
   message: string;
+  sha256Hash?: string;
 }
 
 export interface ReportDownload {
   exportId: string;
   format: string;
   downloadUrl: string;
+  sha256Hash?: string;
   watermark?: { printedBy?: string; printedAt?: string; auditRef?: string };
   /** Masa berlaku URL unduh (detik) — selalu 3600 dari backend. */
   expiresInSeconds?: number;
@@ -73,6 +83,30 @@ export const reportingService = {
 
   async downloadExport(exportId: string): Promise<ReportDownload> {
     return apiClient.get<ReportDownload>(`/reports/exports/${exportId}/download`);
+  },
+
+  /** Unduh langsung workbook ExcelJS Kunjungan Klinik (.xlsx). */
+  async downloadClinicExcel(
+    params: ExcelReportParams = {}
+  ): Promise<{ blob: Blob; filename: string | null }> {
+    const query = new URLSearchParams();
+    if (params.startDate) query.set("startDate", params.startDate);
+    if (params.endDate) query.set("endDate", params.endDate);
+    if (params.siteId) query.set("siteId", params.siteId);
+    const qs = query.toString();
+    return apiClient.getBlob(`/reports/excel/clinic${qs ? `?${qs}` : ""}`);
+  },
+
+  /** Unduh langsung workbook ExcelJS MCU & FTW (.xlsx). */
+  async downloadMcuExcel(
+    params: ExcelReportParams = {}
+  ): Promise<{ blob: Blob; filename: string | null }> {
+    const query = new URLSearchParams();
+    if (params.startDate) query.set("startDate", params.startDate);
+    if (params.endDate) query.set("endDate", params.endDate);
+    if (params.siteId) query.set("siteId", params.siteId);
+    const qs = query.toString();
+    return apiClient.getBlob(`/reports/excel/mcu${qs ? `?${qs}` : ""}`);
   },
 
   async topDiseases(params: {

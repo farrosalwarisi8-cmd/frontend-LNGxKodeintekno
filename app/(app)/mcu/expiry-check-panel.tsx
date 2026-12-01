@@ -15,28 +15,37 @@
  * ditolak 403.
  */
 
-import { Can } from "@/components/can";
 import { useState } from "react";
 import { Card, CardContent } from "@/shared/components/design-system/card";
 import { Button } from "@/shared/components/design-system/button";
 import { AlertTriangle, RefreshCw } from "lucide-react";
-import { mcuService } from "@/lib/services/mcu.service";
-import { permissionsForAction } from "@/lib/actions";
+import { mcuService, type McuExpiryCheckReport } from "@/lib/services/mcu.service";
+import { useDemoMode } from "@/lib/demo-role";
+
+/** Peran yang diizinkan backend pada POST /mcu/cron/check-expirations. */
+const EXPIRY_CHECK_ROLES = new Set(["dokter-oh", "hr", "admin"]);
 
 export default function McuExpiryCheckPanel() {
+  const { role } = useDemoMode();
+  const canRunExpiryCheck = Boolean(role && EXPIRY_CHECK_ROLES.has(role));
   const [running, setRunning] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
+  const [report, setReport] = useState<McuExpiryCheckReport | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const required = permissionsForAction("escalation.run");
-  const disabledReason = `Perlu izin: ${required.join(", ")} (dokter OH / admin sistem / HR).`;
+  const disabledReason = "Hanya tersedia untuk Dokter OH, HR Admin, atau System Administrator.";
 
   const handleRun = async () => {
     setRunning(true);
     setMessage(null);
+    setReport(null);
     setError(null);
     try {
-      await mcuService.triggerExpiryCheck();
-      setMessage("Pemeriksaan kedaluwarsa MCU dijalankan. Reminder mengikuti hasil backend.");
+      const res = await mcuService.triggerExpiryCheck();
+      setReport(res);
+      setMessage(
+        res?.message ??
+          "Pemeriksaan kedaluwarsa MCU selesai dijalankan."
+      );
     } catch (e) {
       setError(e instanceof Error ? e.message : "Gagal menjalankan pemeriksaan kedaluwarsa.");
     } finally {
@@ -54,18 +63,7 @@ export default function McuExpiryCheckPanel() {
             berlaku (H-30, H-14, H-7, overdue). Backend yang menentukan notifikasi yang terkirim.
           </p>
         </div>
-        <Can
-          action="escalation.run"
-          fallback={
-            <div className="flex flex-wrap items-center gap-2">
-              <Button variant="outline" disabled title={disabledReason}>
-                <RefreshCw className="size-4" />
-                Jalankan pemeriksaan
-              </Button>
-              <span className="text-xs text-muted-foreground">{disabledReason}</span>
-            </div>
-          }
-        >
+        {canRunExpiryCheck ? (
           <Button variant="outline" onClick={handleRun} disabled={running}>
             {running ? (
               <RefreshCw className="size-4 animate-spin" />
@@ -74,9 +72,45 @@ export default function McuExpiryCheckPanel() {
             )}
             {running ? "Menjalankan..." : "Jalankan pemeriksaan"}
           </Button>
-        </Can>
+        ) : (
+          <div className="flex flex-wrap items-center gap-2">
+            <Button variant="outline" disabled title={disabledReason}>
+              <RefreshCw className="size-4" />
+              Jalankan pemeriksaan
+            </Button>
+            <span className="text-xs text-muted-foreground">{disabledReason}</span>
+          </div>
+        )}
       </CardContent>
-      {message && <p className="px-4 pb-3 text-sm text-success-600">{message}</p>}
+      {message && <p className="px-4 pb-2 text-sm text-success-600">{message}</p>}
+      {report && (
+        <div className="grid grid-cols-2 gap-2 px-4 pb-4 text-xs sm:grid-cols-6">
+          <div className="rounded-lg bg-muted p-2">
+            <span className="text-muted-foreground">H-30:</span>{" "}
+            <strong>{report.h30Count ?? 0}</strong>
+          </div>
+          <div className="rounded-lg bg-muted p-2">
+            <span className="text-muted-foreground">H-14:</span>{" "}
+            <strong>{report.h14Count ?? 0}</strong>
+          </div>
+          <div className="rounded-lg bg-muted p-2">
+            <span className="text-muted-foreground">H-7:</span>{" "}
+            <strong>{report.h7Count ?? 0}</strong>
+          </div>
+          <div className="rounded-lg bg-muted p-2">
+            <span className="text-muted-foreground">H-0:</span>{" "}
+            <strong>{report.h0Count ?? 0}</strong>
+          </div>
+          <div className="rounded-lg bg-muted p-2">
+            <span className="text-muted-foreground">Overdue:</span>{" "}
+            <strong>{report.overdueCount ?? 0}</strong>
+          </div>
+          <div className="rounded-lg bg-muted p-2">
+            <span className="text-muted-foreground">Notifikasi:</span>{" "}
+            <strong>{report.notificationsDispatched ?? 0}</strong>
+          </div>
+        </div>
+      )}
       {error && <p className="px-4 pb-3 text-sm text-danger-600">{error}</p>}
     </Card>
   );

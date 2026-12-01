@@ -15,7 +15,7 @@ export type Gender = "Male" | "Female"
 
 export type EmployeeStatus = "Active" | "Inactive" | "Mutated" | "Contract Ended"
 
-export type LocationType = "office" | "onshore" | "offshore"
+export type LocationType = "office" | "onshore" | "offshore" | "remote_clinic"
 
 export type MCUStatus =
   | "Draft"
@@ -32,6 +32,7 @@ export type MCUType =
   | "Periodic"
   | "Return to Work"
   | "Special"
+  | "Offshore Clearance"
 
 export type HealthStatus =
   | "Fit to Work"
@@ -59,6 +60,8 @@ export interface User {
   password: string
   name: string
   role: Role
+  /** Kode peran asli dari JWT/backend (mis. DOCTOR_OH, HSE_MANAGER, LAB_ANALYST). */
+  backendRoles?: string[]
   title: string
   /** Status akun di backend (GET /iam/users). undefined = belum diketahui. */
   active?: boolean

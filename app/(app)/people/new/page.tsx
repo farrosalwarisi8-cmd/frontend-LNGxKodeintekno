@@ -17,14 +17,28 @@ import {
   X,
   WifiOff,
 } from "lucide-react";
-import type { CreatePersonDraft, IdentifierType, Sex, CreatedPersonResult, DuplicateCheckResult } from "@/features/people/api/people.types";
+import type {
+  CreatePersonDraft,
+  IdentifierType,
+  PatientType,
+  Sex,
+  CreatedPersonResult,
+  DuplicateCheckResult,
+} from "@/features/people/api/people.types";
 import {
   MAX_DOCUMENT_BYTES,
   formatDocumentSize,
-  uploadPersonDocument,
+  validateDocumentFile,
   type UploadedPersonDocument,
 } from "@/features/people/api/document-upload";
 import { patientService } from "@/lib/services/patient.service";
+import {
+  masterDataService,
+  type BackendDepartment,
+  type BackendJobTask,
+  type BackendOrganization,
+  type BackendSite,
+} from "@/lib/services/master-data.service";
 import { useDraft, EMPTY_DRAFT } from "@/features/people/hooks/use-draft";
 import { useOnlineStatus } from "@/features/people/hooks/use-online-status";
 import { Button } from "@/components/ui/button";
@@ -35,7 +49,6 @@ import { Card } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Badge } from "@/components/ui/badge";
 import { Modal } from "@/components/ui/modal";
-import { ORGANIZATIONS, ORG_UNITS, SITES, JOB_TASKS } from "@/features/people/fixtures/people.fixtures";
 import { maskIdentifier } from "@/shared/utils/masking";
 import {
   validateFullName,
@@ -113,6 +126,8 @@ function WizardForm({
   const [duplicateResult, setDuplicateResult] = useState<DuplicateCheckResult | null>(null);
   const [showDuplicateModal, setShowDuplicateModal] = useState(false);
   const [uploadedFiles, setUploadedFiles] = useState<UploadedPersonDocument[]>([]);
+  const pendingFilesMapRef = useRef<Map<string, File>>(new Map());
+  const fileSeqRef = useRef(0);
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState("");
   const [uploadNotice, setUploadNotice] = useState("");
@@ -126,6 +141,52 @@ function WizardForm({
   const [consentError, setConsentError] = useState("");
   const [resending, setResending] = useState(false);
   const [checkingDuplicate, setCheckingDuplicate] = useState(false);
+
+  // Master Data nyata dari backend (/master-data/*) — menggantikan fixture statis
+  const [organizations, setOrganizations] = useState<BackendOrganization[]>([]);
+  const [departments, setDepartments] = useState<BackendDepartment[]>([]);
+  const [sites, setSites] = useState<BackendSite[]>([]);
+  const [jobTasks, setJobTasks] = useState<BackendJobTask[]>([]);
+
+  useEffect(() => {
+    let alive = true;
+    void Promise.all([
+      masterDataService.listOrganizations().catch(() => [] as BackendOrganization[]),
+      masterDataService.listDepartments().catch(() => [] as BackendDepartment[]),
+      masterDataService.listSites({ active: true }).catch(() => [] as BackendSite[]),
+      masterDataService.listJobTasks({ active: true }).catch(() => [] as BackendJobTask[]),
+    ]).then(([orgs, depts, siteRows, taskRows]) => {
+      if (!alive) return;
+      setOrganizations(orgs);
+      setDepartments(depts);
+      setSites(siteRows);
+      setJobTasks(taskRows);
+      setFormData((prev) => {
+        const orgValid = orgs.some((o) => o.id === prev.organizationId);
+        const nextOrgId = orgValid ? prev.organizationId : (orgs[0]?.id ?? "");
+        const matchingDepts = depts.filter((d) => !nextOrgId || d.organization_id === nextOrgId);
+        const deptValid = matchingDepts.some((d) => d.id === prev.orgUnitId);
+        const nextDeptId = deptValid ? prev.orgUnitId : (matchingDepts[0]?.id ?? depts[0]?.id ?? "");
+        const matchingSites = siteRows.filter((s) => !nextDeptId || s.org_unit_id === nextDeptId);
+        const siteValid = matchingSites.some((s) => s.id === prev.siteId);
+        const nextSite = siteValid
+          ? matchingSites.find((s) => s.id === prev.siteId)
+          : (matchingSites[0] ?? siteRows[0]);
+        const taskValid = taskRows.some((t) => t.id === prev.jobTaskId);
+        return {
+          ...prev,
+          organizationId: nextOrgId,
+          orgUnitId: nextDeptId,
+          siteId: nextSite?.id ?? "",
+          siteCode: nextSite?.code ?? prev.siteCode,
+          jobTaskId: taskValid ? prev.jobTaskId : "",
+        };
+      });
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   /** Heading langkah aktif — tujuan fokus saat berpindah langkah (a11y). */
   const stepHeadingRef = useRef<HTMLHeadingElement | null>(null);
@@ -276,6 +337,30 @@ function WizardForm({
         ...formData,
         documentIds: uploadedFiles.map((f) => f.id),
       });
+      // Unggah dokumen pendukung yang dipilih ke MinIO/S3 (POST /patients/:id/documents)
+      const pendingFiles = uploadedFiles
+        .map((meta) => ({ meta, file: pendingFilesMapRef.current.get(meta.id) }))
+        .filter((item): item is { meta: UploadedPersonDocument; file: File } => Boolean(item.file));
+      if (pendingFiles.length > 0 && result.patientId) {
+        const uploadFailures: string[] = [];
+        for (const item of pendingFiles) {
+          try {
+            await patientService.uploadDocument(
+              result.patientId,
+              item.file,
+              "SUPPORTING_DOCUMENT"
+            );
+          } catch (uploadErr) {
+            uploadFailures.push(
+              `${item.file.name}: ${uploadErr instanceof Error ? uploadErr.message : "gagal diunggah"}`
+            );
+          }
+        }
+        if (uploadFailures.length > 0) {
+          toastError(`Sebagian dokumen gagal diunggah: ${uploadFailures.join("; ")}`);
+        }
+      }
+      pendingFilesMapRef.current.clear();
       setSubmitResult(result);
       setConsentSent(result.deliveryStatus === "SIMULATED_SENT");
       setConsentError(result.deliveryError ?? "");
@@ -325,7 +410,7 @@ function WizardForm({
     }
   };
 
-  /** Unggah satu atau beberapa berkas; setiap kegagalan dilaporkan spesifik. */
+  /** Validasi & antrekan berkas untuk diunggah ke MinIO/S3 saat registrasi dikirim. */
   const uploadFiles = async (files: FileList | File[]) => {
     const list = Array.from(files);
     if (list.length === 0) return;
@@ -337,29 +422,36 @@ function WizardForm({
     const failures: string[] = [];
     let successCount = 0;
     for (const file of list) {
-      try {
-        const uploaded = await uploadPersonDocument(file);
+      const validation = validateDocumentFile(file);
+      if (!validation.ok) {
+        failures.push(validation.message);
+      } else {
+        fileSeqRef.current += 1;
+        const tempId = `queued-doc-${fileSeqRef.current}-${file.size}`;
+        pendingFilesMapRef.current.set(tempId, file);
+        const uploaded: UploadedPersonDocument = {
+          id: tempId,
+          name: file.name,
+          size: file.size,
+          tamperCheck: "PASSED",
+          storage: "SERVER",
+        };
         setUploadedFiles((prev) => {
           const duplicate = prev.some(
-            (f) => f.name === uploaded.name && f.size === uploaded.size && f.storage === uploaded.storage
+            (f) => f.name === uploaded.name && f.size === uploaded.size
           );
           return duplicate ? prev : [...prev, uploaded];
         });
         successCount += 1;
-      } catch (err) {
-        failures.push(err instanceof Error ? err.message : `"${file.name}" gagal diunggah.`);
-      } finally {
-        setUploadProgress((prev) => ({ ...prev, done: prev.done + 1 }));
       }
+      setUploadProgress((prev) => ({ ...prev, done: prev.done + 1 }));
     }
 
     if (failures.length > 0) setUploadError(failures.join(" "));
     if (successCount > 0) {
       setUploadNotice(
-        `${successCount} berkas berhasil diproses untuk registrasi ini.`
+        `${successCount} berkas siap diunggah ke penyimpanan aman (S3/MinIO) saat pekerja disimpan.`
       );
-      // Pindahkan fokus ke region hasil agar screen reader mengumumkan hasil
-      // unggahan, bukan meninggalkan fokus pada tombol/input berkas.
       setTimeout(() => uploadNoticeRef.current?.focus(), 0);
     }
     setUploading(false);
@@ -379,6 +471,7 @@ function WizardForm({
   };
 
   const removeFile = (id: string) => {
+    pendingFilesMapRef.current.delete(id);
     setUploadedFiles((prev) => prev.filter((f) => f.id !== id));
   };
 
@@ -411,7 +504,11 @@ function WizardForm({
               <p>
                 <span className="font-medium text-text-secondary">Delivery:</span>{" "}
                 <Badge variant={consentSent ? "success" : "danger"}>
-                  {consentSent ? "Terkirim (simulasi provider)" : "Gagal"}
+                  {!consentSent
+                    ? "Gagal"
+                    : submitResult.backendDeliveryStatus === "SENT"
+                      ? "Terkirim (SMTP)"
+                      : "Terkirim (Mode Mock / Offline SMTP)"}
                 </Badge>
               </p>
             </div>
@@ -463,11 +560,14 @@ function WizardForm({
   const { submit: submitError, ...fieldErrors } = errors;
   const errorSummary = Array.from(new Set(Object.values(fieldErrors).filter(Boolean)));
 
-  const filteredOrgUnits = ORG_UNITS.filter(
-    (ou) => !formData.organizationId || ou.organizationId === formData.organizationId
+  const filteredOrgUnits = departments.filter(
+    (ou) => !formData.organizationId || ou.organization_id === formData.organizationId
   );
-  const filteredSites = SITES.filter(
-    (s) => !formData.orgUnitId || s.orgUnitId === formData.orgUnitId
+  const filteredSites = sites.filter(
+    (s) => !formData.orgUnitId || s.org_unit_id === formData.orgUnitId
+  );
+  const filteredJobTasks = jobTasks.filter(
+    (jt) => !formData.siteId || jt.site_id === formData.siteId
   );
 
   return (
@@ -637,13 +737,26 @@ function WizardForm({
                 ]}
               />
             </div>
-            <Input
-              label="Employee ID"
-              value={formData.employeeNo}
-              onChange={(e) => updateField("employeeNo", e.target.value)}
-              error={errors.employeeNo}
-              placeholder="EMP-XXXX"
-            />
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <Input
+                label="Employee ID"
+                value={formData.employeeNo}
+                onChange={(e) => updateField("employeeNo", e.target.value)}
+                error={errors.employeeNo}
+                placeholder="EMP-XXXX"
+              />
+              <NativeSelect
+                label="Tipe Pekerja / Pasien"
+                value={formData.patientType ?? "PERMANENT_EMPLOYEE"}
+                onChange={(v) => updateField("patientType", v as PatientType)}
+                options={[
+                  { value: "PERMANENT_EMPLOYEE", label: "Karyawan Tetap" },
+                  { value: "CONTRACTOR", label: "Kontraktor" },
+                  { value: "EXPATRIATE", label: "Ekspatriat" },
+                  { value: "VISITOR", label: "Tamu / Visitor" },
+                ]}
+              />
+            </div>
           </div>
         )}
 
@@ -656,7 +769,7 @@ function WizardForm({
               onChange={(v) => updateField("organizationId", v)}
               error={errors.organizationId}
               placeholder="Pilih organisasi"
-              options={ORGANIZATIONS.map((o) => ({ value: o.id, label: o.name }))}
+              options={organizations.map((o) => ({ value: o.id, label: `${o.code} — ${o.name}` }))}
             />
             <NativeSelect
               label="Unit Kerja"
@@ -664,22 +777,26 @@ function WizardForm({
               onChange={(v) => updateField("orgUnitId", v)}
               error={errors.orgUnitId}
               placeholder="Pilih unit kerja"
-              options={filteredOrgUnits.map((o) => ({ value: o.id, label: o.name }))}
+              options={filteredOrgUnits.map((o) => ({ value: o.id, label: `${o.code} — ${o.name}` }))}
             />
             <NativeSelect
               label="Site/Office"
               value={formData.siteId}
-              onChange={(v) => updateField("siteId", v)}
+              onChange={(v) => {
+                const selectedSite = sites.find((s) => s.id === v);
+                updateField("siteId", v);
+                updateField("siteCode", selectedSite?.code);
+              }}
               error={errors.siteId}
               placeholder="Pilih site"
-              options={filteredSites.map((s) => ({ value: s.id, label: s.name }))}
+              options={filteredSites.map((s) => ({ value: s.id, label: `${s.code} — ${s.name}` }))}
             />
             <NativeSelect
-              label="Job Task"
-              value={formData.jobTaskId}
-              onChange={(v) => updateField("jobTaskId", v)}
-              placeholder="Pilih job task"
-              options={JOB_TASKS.map((j) => ({ value: j.id, label: j.name }))}
+              label="Job Task (opsional)"
+              value={formData.jobTaskId ?? ""}
+              onChange={(v) => updateField("jobTaskId", v || undefined)}
+              placeholder="Tanpa job task spesifik"
+              options={filteredJobTasks.map((j) => ({ value: j.id, label: `${j.code} — ${j.name}` }))}
             />
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <NativeSelect

@@ -36,6 +36,22 @@ interface BackendListRow {
   updated_at?: string;
 }
 
+interface BackendConsentRow {
+  id: string;
+  consent_type?: string;
+  version?: string;
+  status?: string;
+  granted_at?: string | null;
+  expired_at?: string | null;
+  created_at?: string;
+  consent_events?: Array<{
+    id: string;
+    event_type: string;
+    email?: string;
+    event_at?: string;
+  }>;
+}
+
 interface BackendProfile {
   id: string;
   medical_record_no: string;
@@ -51,6 +67,7 @@ interface BackendProfile {
     birth_date?: string;
     email?: string;
     phone?: string;
+    employment_status?: string;
     join_date?: string;
     created_at?: string;
     organization?: { id?: string; name?: string };
@@ -59,13 +76,27 @@ interface BackendProfile {
     job_task?: { id?: string; name?: string };
   };
   identifiers?: Array<{ identifier_type?: string; identifier_last4?: string }>;
+  patient_documents?: BackendPatientDocument[];
+  consents?: BackendConsentRow[];
   /**
    * Hanya diisi untuk user medis (Medical Data Firewall).
-   * Fase 3: satu-satunya jalur baca encounter klinik di backend
-   * (tidak ada GET /clinic/encounters) — dipakai FE untuk memakai ulang
-   * encounter appointment yang sudah ada, bukan membuat duplikat.
    */
   clinical_encounters?: BackendClinicalEncounter[];
+}
+
+export interface BackendPatientDocument {
+  id: string;
+  patient_id?: string;
+  document_type?: string;
+  object_key?: string;
+  sha256_hash?: string;
+  tamper_check_status?: "PASS" | "HOLD" | "FAILED" | string;
+  status?: string;
+  uploaded_by?: string | null;
+  created_at?: string;
+  fileName?: string;
+  sizeBytes?: number;
+  contentType?: string;
 }
 
 export interface BackendClinicalEncounter {
@@ -90,9 +121,14 @@ interface BackendConsentResult {
   consentId?: string;
   recipient?: string;
   verificationToken?: string;
+  deliveryStatus?: "SENT" | "MOCK_SENT";
   message?: string;
   status?: string;
+  tokenState?: "VALID" | "USED" | "REVOKED" | "EXPIRED";
   consentStatus?: string;
+  patientName?: string;
+  consentType?: string;
+  expiresAt?: string;
   verifiedAt?: string;
 }
 
@@ -112,9 +148,40 @@ function mapConsentStatus(status?: string): ConsentStatus {
   }
 }
 
+function mapConsentEventType(raw?: string): "CREATED" | "SENT" | "OPENED" | "APPROVED" | "REJECTED" | "RESENT" | "EXPIRED" | "DELIVERY_FAILED" {
+  switch ((raw ?? "").toUpperCase()) {
+    case "TOKEN_DISPATCHED":
+      return "SENT";
+    case "LINK_OPENED":
+    case "VIEW":
+      return "OPENED";
+    case "AGREED":
+    case "APPROVED":
+    case "GRANT":
+      return "APPROVED";
+    case "REVOKED":
+    case "REJECTED":
+    case "DECLINED":
+      return "REJECTED";
+    case "EXPIRED":
+      return "EXPIRED";
+    default:
+      return "CREATED";
+  }
+}
+
 function mapProfile(p: BackendProfile): Person {
   const emp = p.employee ?? {};
   const identifier = p.identifiers?.[0];
+  const latestConsent = p.consents?.[0];
+  const empStatusRaw = (emp.employment_status ?? "ACTIVE").toUpperCase();
+  const employmentStatus: Person["employmentStatus"] =
+    empStatusRaw === "INACTIVE"
+      ? "INACTIVE"
+      : empStatusRaw === "ARCHIVED"
+        ? "ARCHIVED"
+        : "ACTIVE";
+
   return {
     id: p.id,
     fullName: p.full_name ?? emp.full_name ?? "",
@@ -134,12 +201,46 @@ function mapProfile(p: BackendProfile): Person {
     siteName: emp.site?.name ?? "",
     jobTaskId: emp.job_task?.id,
     jobTaskName: emp.job_task?.name,
-    employmentStatus: "ACTIVE",
+    employmentStatus,
     joinDate: (emp.join_date ?? emp.created_at ?? "").slice(0, 10),
     email: emp.email ?? "",
     phone: emp.phone ?? "",
     emergencyContact: { name: "", relationship: "", phone: "" },
-    documents: [],
+    documents: (p.patient_documents ?? []).map((doc) => ({
+      id: doc.id,
+      name: doc.object_key?.split("/").pop() ?? doc.document_type ?? "Dokumen",
+      type: doc.document_type ?? "SUPPORTING_DOCUMENT",
+      mimeType: doc.contentType ?? "application/octet-stream",
+      size: doc.sizeBytes ?? 0,
+      uploadedAt: doc.created_at ?? "",
+      tamperCheck:
+        doc.tamper_check_status === "FAILED" || doc.tamper_check_status === "HOLD"
+          ? "HOLD"
+          : "PASSED",
+    })),
+    consent: latestConsent
+      ? {
+          id: latestConsent.id,
+          personId: p.id,
+          type: latestConsent.consent_type ?? "DATA_PROCESSING",
+          version: latestConsent.version ?? "1.0",
+          status: mapConsentStatus(latestConsent.status),
+          token: "",
+          createdAt: latestConsent.created_at ?? "",
+          sentAt: latestConsent.consent_events?.find((e) => e.event_type === "TOKEN_DISPATCHED")
+            ?.event_at,
+          decidedAt: latestConsent.granted_at ?? undefined,
+          expiresAt: latestConsent.expired_at ?? "",
+          events: (latestConsent.consent_events ?? []).map((ev) => ({
+            id: ev.id,
+            type: mapConsentEventType(ev.event_type),
+            label: ev.event_type.replace(/_/g, " "),
+            occurredAt: ev.event_at ?? latestConsent.created_at ?? "",
+            actorLabel: ev.email ?? "Sistem",
+            metadata: {},
+          })),
+        }
+      : undefined,
     createdAt: p.created_at ?? "",
     updatedAt: p.updated_at ?? "",
   };
@@ -207,8 +308,21 @@ export const patientService = {
   },
 
   async create(draft: CreatePersonDraft): Promise<CreatedPersonResult> {
-    // Cakupan organisasi/site diambil dari akun yang login (FK wajib valid)
-    const scope = await resolveScope();
+    // Cakupan organisasi/site: gunakan pilihan master data bila valid, fallback resolveScope()
+    const isUuid = (v?: string) =>
+      Boolean(v && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v));
+    const scope =
+      isUuid(draft.organizationId) && isUuid(draft.orgUnitId) && isUuid(draft.siteId)
+        ? {
+            organizationId: draft.organizationId,
+            orgUnitId: draft.orgUnitId,
+            siteId: draft.siteId,
+            siteCode: draft.siteCode || "SITE-PLANT-01",
+          }
+        : await resolveScope();
+
+    const safeJobTaskId =
+      draft.jobTaskId && isUuid(draft.jobTaskId) ? draft.jobTaskId : undefined;
 
     const created = await apiClient.post<BackendCreateResult>("/patients", {
       employeeNo: draft.employeeNo,
@@ -221,15 +335,16 @@ export const patientService = {
       orgUnitId: scope.orgUnitId,
       siteId: scope.siteId,
       siteCode: scope.siteCode,
-      jobTaskId: draft.jobTaskId,
+      ...(safeJobTaskId ? { jobTaskId: safeJobTaskId } : {}),
       identifierType: draft.identifierType,
       identifierValue: draft.identifierValue,
-      patientType: "PERMANENT_EMPLOYEE",
+      patientType: draft.patientType || "PERMANENT_EMPLOYEE",
     });
 
     // Kirim consent digital (POST /consents/send) -> token verifikasi publik
     let consent: BackendConsentResult = {};
     let deliveryStatus: CreatedPersonResult["deliveryStatus"] = "SIMULATED_FAILED";
+    let backendDeliveryStatus: CreatedPersonResult["backendDeliveryStatus"] = "FAILED";
     let deliveryError: string | undefined;
     try {
       consent = await apiClient.post<BackendConsentResult>("/consents/send", {
@@ -238,8 +353,10 @@ export const patientService = {
         consentType: draft.consentType || "DATA_PROCESSING",
       });
       deliveryStatus = "SIMULATED_SENT";
+      backendDeliveryStatus = consent.deliveryStatus ?? "MOCK_SENT";
     } catch (e) {
       deliveryStatus = "SIMULATED_FAILED";
+      backendDeliveryStatus = "FAILED";
       // Jangan sembunyikan kegagalan: UI wajib tahu consent TIDAK terkirim.
       deliveryError = e instanceof Error ? e.message : "Permintaan consent gagal dikirim.";
     }
@@ -254,6 +371,7 @@ export const patientService = {
         ? `${window.location.origin}/public/consent/${consent.verificationToken}`
         : "",
       deliveryStatus,
+      backendDeliveryStatus,
       deliveryError,
     };
   },
@@ -333,14 +451,55 @@ export const patientService = {
   async verifyConsent(
     token: string,
     action: string
-  ): Promise<{ success: boolean; status: ConsentStatus }> {
+  ): Promise<{
+    success: boolean;
+    status: ConsentStatus;
+    tokenState?: "VALID" | "USED" | "REVOKED" | "EXPIRED";
+    patientName?: string;
+    consentType?: string;
+    expiresAt?: string;
+    message?: string;
+  }> {
     const res = await apiClient.post<BackendConsentResult>(
       "/public/consents/verify",
       { token, action }
     );
+    const isExpired = (res.status ?? "").toUpperCase() === "EXPIRED";
     return {
-      success: (res.status ?? "SUCCESS") === "SUCCESS",
-      status: mapConsentStatus(res.consentStatus),
+      success: !isExpired && (res.status ?? "SUCCESS") === "SUCCESS",
+      status: isExpired ? "EXPIRED" : mapConsentStatus(res.consentStatus),
+      tokenState: isExpired ? "EXPIRED" : res.tokenState,
+      patientName: res.patientName,
+      consentType: res.consentType,
+      expiresAt: res.expiresAt,
+      message: res.message,
     };
+  },
+
+  async listDocuments(patientId: string): Promise<BackendPatientDocument[]> {
+    return apiClient.get<BackendPatientDocument[]>(`/patients/${patientId}/documents`);
+  },
+
+  async uploadDocument(
+    patientId: string,
+    file: File,
+    documentType = "SUPPORTING_DOCUMENT"
+  ): Promise<BackendPatientDocument> {
+    const formData = new FormData();
+    formData.append("file", file);
+    formData.append("documentType", documentType);
+    return apiClient.postForm<BackendPatientDocument>(
+      `/patients/${patientId}/documents`,
+      formData
+    );
+  },
+
+  async getDocumentDownloadUrl(
+    patientId: string,
+    documentId: string
+  ): Promise<{ id: string; url: string; objectKey?: string; expiresIn: number }> {
+    return apiClient.get<{ id: string; url: string; objectKey?: string; expiresIn: number }>(
+      `/patients/${patientId}/documents/${documentId}/download`
+    );
   },
 };

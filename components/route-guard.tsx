@@ -43,6 +43,7 @@ export const ROUTE_PERMISSIONS: readonly RoutePermissionRule[] = [
   { pattern: /^\/audit-logs(?:\/.*)?$/, permission: "view-audit-logs" },
   // Kontrol sistem (System Administrator): konfigurasi, API key, monitoring TTE.
   { pattern: /^\/system-config(?:\/.*)?$/, permission: "manage-system-config" },
+  { pattern: /^\/notifications-admin(?:\/.*)?$/, permission: "manage-system-config" },
   { pattern: /^\/api-keys(?:\/.*)?$/, permission: "manage-api-keys" },
   { pattern: /^\/tte(?:\/.*)?$/, permission: "view-tte" },
   { pattern: /^\/emergency-detail(?:\/.*)?$/, permission: "monitor-emergency" },

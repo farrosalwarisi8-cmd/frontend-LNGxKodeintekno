@@ -80,6 +80,7 @@ const WORSENING_FLAG_KEYS = [
 
 /** Key yang biasanya memuat nama metrik pada satu entri perhitungan. */
 const NAME_KEYS = [
+  "calculation_type",
   "name",
   "metric",
   "label",
@@ -93,7 +94,7 @@ const NAME_KEYS = [
 ] as const;
 
 /** Key yang biasanya memuat nilai utama pada satu entri perhitungan. */
-const VALUE_KEYS = ["value", "result", "val", "score", "measurement"] as const;
+const VALUE_KEYS = ["result_label", "value", "result", "val", "score", "measurement"] as const;
 
 /** Key yang biasanya memuat satuan. */
 const UNIT_KEYS = ["unit", "units", "unit_symbol", "satuan"] as const;
@@ -102,6 +103,11 @@ const UNIT_KEYS = ["unit", "units", "unit_symbol", "satuan"] as const;
 const SKIP_KEYS = new Set<string>([
   "id",
   "uuid",
+  "mcu_cycle_id",
+  "rule_id",
+  "calculated_at",
+  "inputs",
+  "outputs",
   "created_at",
   "updated_at",
   "createdat",

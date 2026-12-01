@@ -28,6 +28,7 @@ export const BACKEND_ROLE_MAP: Record<string, string> = {
   HSE_OFFICER: "hse",
   HSE_MANAGER: "hse",
   MANAGEMENT: "manajemen",
+  COMPLIANCE_AUDITOR: "admin",
 };
 
 /** Nama tampilan peran (dipakai untuk title user pada sidebar/topbar). */
@@ -91,6 +92,7 @@ export interface SessionUser {
   username: string;
   name: string;
   role: string;
+  backendRoles?: string[];
   isMedicalRole: boolean;
 }
 
@@ -107,6 +109,8 @@ export interface LoginResponse {
    * lalu memverifikasi kode (`/auth/mfa/verify`) sebelum token diterbitkan.
    */
   mfaSetupRequired?: boolean;
+  /** Token sementara ber-scope MFA_SETUP (berlaku 10 menit, hanya untuk /auth/mfa/setup & /enable). */
+  mfaSetupToken?: string;
   userId?: string;
   mfaMethod?: string;
   message?: string;
@@ -123,6 +127,7 @@ export interface MfaVerifyResponse {
 export interface MfaSetupResponse {
   secret: string;
   otpauthUri: string;
+  qrCodeDataUrl?: string;
   issuer: string;
   account: string;
   instructions?: string;
@@ -132,6 +137,10 @@ export interface MfaSetupResponse {
 export interface MfaEnableResponse {
   success: boolean;
   message: string;
+  accessToken?: string;
+  refreshToken?: string;
+  expiresIn?: number;
+  user?: BackendUser;
 }
 
 /** Response `POST /auth/mfa/disable`. */
@@ -146,6 +155,7 @@ export function toSessionUser(user: BackendUser): SessionUser {
     username: user.username,
     name: user.username,
     role: mapBackendRole(user.roles ?? []),
+    backendRoles: user.roles ?? [],
     isMedicalRole: user.isMedicalRole ?? false,
   };
 }
@@ -233,19 +243,39 @@ export const authService = {
    * ke Google/Microsoft Authenticator. Wajib Bearer token; dipakai pada alur
    * `mfaSetupRequired` — lihat catatan di `LoginResponse.mfaSetupRequired`.
    */
-  async setupMfa(): Promise<MfaSetupResponse> {
-    return apiClient.post<MfaSetupResponse>("/auth/mfa/setup", {});
+  async setupMfa(setupToken?: string): Promise<MfaSetupResponse> {
+    return apiClient.post<MfaSetupResponse>(
+      "/auth/mfa/setup",
+      {},
+      setupToken
+        ? {
+            skipAuthRedirect: true,
+            headers: { Authorization: `Bearer ${setupToken}` },
+          }
+        : { skipAuthRedirect: true }
+    );
   },
 
-  /**
-   * Modul 1 — `POST /auth/mfa/enable`.
-   *
-   * Memverifikasi kode TOTP pertama dan mengaktifkan MFA pada akun. Wajib
-   * Bearer token (token sementara dari login tahap pertama belum cukup; alur
-   * demo memakai bypass OTP `123456` yang dikontrol kebijakan backend).
-   */
-  async enableMfa(secret: string, totpCode: string): Promise<MfaEnableResponse> {
-    return apiClient.post<MfaEnableResponse>("/auth/mfa/enable", { secret, totpCode });
+  async enableMfa(
+    secret: string,
+    totpCode: string,
+    setupToken?: string
+  ): Promise<MfaEnableResponse> {
+    const res = await apiClient.post<MfaEnableResponse>(
+      "/auth/mfa/enable",
+      { secret, totpCode },
+      setupToken
+        ? {
+            skipAuthRedirect: true,
+            headers: { Authorization: `Bearer ${setupToken}` },
+          }
+        : { skipAuthRedirect: true }
+    );
+    if (res.accessToken) {
+      setToken(res.accessToken);
+      if (res.refreshToken) setRefreshToken(res.refreshToken);
+    }
+    return res;
   },
 
   /**

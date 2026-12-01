@@ -2,7 +2,7 @@
 
 import { Can, useCan } from "@/components/can";
 
-import { useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useStore, useCurrentUser } from "@/lib/store";
 import { useDemoMode } from "@/lib/demo-role";
@@ -18,7 +18,9 @@ import {
 import {
   reportingService,
   type ReportDefinition,
+  type ReportDownload,
   type TopDiseaseItem,
+  type TopDiseasesResult,
 } from "@/lib/services/reporting.service";
 import { ErrorState } from "@/components/ui/error-state";
 import { EmptyState } from "@/components/ui/empty-state";
@@ -26,11 +28,12 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Select } from "@/components/ui/select";
-import { formatDate } from "@/lib/format";
+import { formatDate, formatDateTime } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import {
   BarChart3,
   Download,
+  FileSpreadsheet,
   TrendingUp,
   Users,
   Activity,
@@ -39,6 +42,33 @@ import {
   BadgeCheck,
   ShieldCheck,
 } from "lucide-react";
+
+const TOP_DISEASES_BACKEND_ROLES = new Set([
+  "hse",
+  "hr",
+  "dokter-oh",
+  "admin",
+]);
+
+const EXCEL_REPORT_BACKEND_ROLES = new Set([
+  "dokter-oh",
+  "dokter-klinik",
+  "perawat",
+  "hse",
+  "hr",
+  "admin",
+]);
+
+function triggerBlobDownload(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
 
 interface StatusBarProps {
   label: string;
@@ -105,30 +135,57 @@ export default function ReportsPage() {
   const showVisitMetrics = !isWorker && can("reports.view-visits");
   const showDiagnosisMetrics = !isWorker && can("reports.view-diagnosis");
   const showPharmacyMetrics = !isWorker && can("reports.view-pharmacy");
+  const canQueryTopDiseases = Boolean(
+    role && TOP_DISEASES_BACKEND_ROLES.has(role)
+  );
+  const canDownloadExcel = Boolean(
+    role && EXCEL_REPORT_BACKEND_ROLES.has(role)
+  );
+  const activeSiteId = useStore((s) => s.activeSiteId);
 
   const [topDiseases, setTopDiseases] = useState<TopDiseaseItem[]>([]);
+  const [topDiseasesMeta, setTopDiseasesMeta] = useState<{
+    totalSampledCases?: number;
+    anonymityDeclaration?: string;
+  } | null>(null);
   const [definitions, setDefinitions] = useState<ReportDefinition[]>([]);
+  const [selectedDefId, setSelectedDefId] = useState<string>("");
+  const [exportFormat, setExportFormat] = useState<"XLSX" | "CSV" | "PDF">("XLSX");
   const [exporting, setExporting] = useState(false);
+  const [excelBusy, setExcelBusy] = useState<"clinic" | "mcu" | null>(null);
   const [exportMsg, setExportMsg] = useState<string | null>(null);
+  const [lastDownloadMeta, setLastDownloadMeta] = useState<ReportDownload | null>(
+    null
+  );
   // Peringatan ketika sebagian sumber data ditolak backend (mis. /patients untuk
   // role MANAGEMENT) agar angka parsial tidak disalahartikan sebagai "nol".
   const [partialNotice, setPartialNotice] = useState<string | null>(null);
 
+  const computeDateRange = useCallback(() => {
+    const endDate = new Date().toISOString().slice(0, 10);
+    const days = periodDays === "all" ? null : Number(periodDays);
+    const startDate = days
+      ? new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10)
+      : `${new Date().getFullYear()}-01-01`;
+    return {
+      startDate,
+      endDate,
+      siteId: locationFilter || activeSiteId || undefined,
+    };
+  }, [periodDays, locationFilter, activeSiteId]);
+
+  const showTopDiseasesCard = !isWorker && (canQueryTopDiseases || showDiagnosisMetrics);
+
   // Modul 8 — data laporan & analitik dari backend
   const { loading, error, refetch } = useSyncedModules(async () => {
     setPartialNotice(null);
-    // Hanya sumber data yang boleh diakses role ini yang diambil, supaya
-    // laporan non-klinis (HR/System Administrator) tidak memicu request
-    // klinis yang pasti ditolak backend.
     const tasks: Array<Promise<unknown>> = [];
     if (!isWorker && canViewEmployees) tasks.push(syncPatients(1, 100));
     if (showMcuMetrics) tasks.push(syncMcu(1, 100));
     if (showVisitMetrics) tasks.push(syncQueues());
     if (showPharmacyMetrics) tasks.push(syncDispensings());
-    // Status kepatuhan selalu berasal dari assessment FTW backend (bukan seed).
     tasks.push(syncWorkHealthStatus());
 
-    // Satu sumber yang ditolak tidak boleh mengosongkan seluruh halaman laporan.
     const syncResults = await Promise.allSettled(tasks);
     const rejected = syncResults.filter(
       (r): r is PromiseRejectedResult => r.status === "rejected"
@@ -141,32 +198,75 @@ export default function ReportsPage() {
         "Sebagian data tidak dapat dimuat karena keterbatasan akses peran Anda; angka di bawah hanya mencakup sumber data yang berhasil dibaca."
       );
     }
-    const [analytics, defs] = await Promise.all([
-      showDiagnosisMetrics
-        ? reportingService.topDiseases({}).catch(() => null)
-        : Promise.resolve(null),
-      reportingService.getDefinitions().catch(() => []),
-    ]);
-    setTopDiseases(analytics ? analytics.top10Morbidity ?? [] : []);
+    const range = computeDateRange();
+    const [analytics, defs]: [TopDiseasesResult | null, ReportDefinition[]] =
+      await Promise.all([
+        !isWorker && canQueryTopDiseases
+          ? reportingService.topDiseases(range).catch(() => null)
+          : Promise.resolve(null),
+        !isWorker
+          ? reportingService.getDefinitions().catch(() => [])
+          : Promise.resolve([]),
+      ]);
+    setTopDiseases(analytics?.top10Morbidity ?? []);
+    setTopDiseasesMeta(
+      analytics
+        ? {
+            totalSampledCases: analytics.totalSampledCases,
+            anonymityDeclaration: analytics.anonymityDeclaration,
+          }
+        : null
+    );
     setDefinitions(defs);
+    if (defs.length > 0 && !selectedDefId) {
+      setSelectedDefId(defs[0].id);
+    }
   });
+
+  // Muat ulang Top-10 Morbidity setiap kali filter periode atau lokasi berubah.
+  useEffect(() => {
+    if (isWorker || !canQueryTopDiseases) return;
+    let alive = true;
+    const range = computeDateRange();
+    void reportingService
+      .topDiseases(range)
+      .then((analytics) => {
+        if (!alive) return;
+        setTopDiseases(analytics?.top10Morbidity ?? []);
+        setTopDiseasesMeta(
+          analytics
+            ? {
+                totalSampledCases: analytics.totalSampledCases,
+                anonymityDeclaration: analytics.anonymityDeclaration,
+              }
+            : null
+        );
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [isWorker, canQueryTopDiseases, computeDateRange]);
 
   const handleExport = async () => {
     setExporting(true);
     setExportMsg(null);
+    setLastDownloadMeta(null);
     try {
-      const def = definitions[0];
+      const def =
+        definitions.find((d) => d.id === selectedDefId) ?? definitions[0];
       if (!def) throw new Error("Tidak ada definisi laporan di backend.");
-      const days = periodDays === "all" ? null : Number(periodDays);
-      const startDate = days
-        ? new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10)
-        : `${new Date().getFullYear()}-01-01`;
-      const run = await reportingService.runReport(def.id, "PDF", {
-        startDate,
-        endDate: new Date().toISOString().slice(0, 10),
+      const range = computeDateRange();
+      const run = await reportingService.runReport(def.id, exportFormat, {
+        startDate: range.startDate,
+        endDate: range.endDate,
+        ...(range.siteId ? { siteId: range.siteId } : {}),
       });
       const download = await reportingService.downloadExport(run.exportId);
-      setExportMsg(`Laporan ${run.format} dibuat (${run.status}).`);
+      setLastDownloadMeta(download);
+      setExportMsg(
+        `Laporan ${def.name ?? def.code ?? ""} (${run.format}) dibuat (${run.status}).`
+      );
       if (download?.downloadUrl) {
         window.open(download.downloadUrl, "_blank", "noopener");
       }
@@ -174,6 +274,32 @@ export default function ReportsPage() {
       setExportMsg(e instanceof Error ? e.message : "Ekspor laporan gagal.");
     } finally {
       setExporting(false);
+    }
+  };
+
+  const handleDirectExcel = async (kind: "clinic" | "mcu") => {
+    setExcelBusy(kind);
+    setExportMsg(null);
+    try {
+      const range = computeDateRange();
+      const { blob, filename } =
+        kind === "clinic"
+          ? await reportingService.downloadClinicExcel(range)
+          : await reportingService.downloadMcuExcel(range);
+      const fallbackName =
+        kind === "clinic"
+          ? `laporan-kunjungan-klinik-${range.startDate}_${range.endDate}.xlsx`
+          : `laporan-mcu-ftw-${range.startDate}_${range.endDate}.xlsx`;
+      triggerBlobDownload(blob, filename ?? fallbackName);
+      setExportMsg(
+        `Berhasil mengunduh ${filename ?? fallbackName}.`
+      );
+    } catch (e) {
+      setExportMsg(
+        e instanceof Error ? e.message : "Gagal mengunduh laporan Excel (.xlsx)."
+      );
+    } finally {
+      setExcelBusy(null);
     }
   };
 
@@ -250,11 +376,7 @@ export default function ReportsPage() {
     count: scopedVisits.filter((v) => v.diagnosisIds?.includes(d.id)).length,
   })).sort((a, b) => b.count - a.count).slice(0, 10);
 
-  // Backend bisa mengirim entri analitik tanpa kode/nama (mis. agregat kosong).
-  // Baris tanpa label dibuang agar tabel tidak menampilkan "- —" dengan angka 0.
-  // Analitik backend tidak menerima filter klien; saat filter aktif, angka
-  // diturunkan dari kunjungan yang sudah difilter agar konsisten.
-  const useBackendAnalytics = !filterActive && topDiseases.length > 0;
+  const useBackendAnalytics = topDiseases.length > 0;
   const topRows = (
     useBackendAnalytics
       ? topDiseases.map((t, i) => {
@@ -264,12 +386,24 @@ export default function ReportsPage() {
             key: code || name || String(i),
             label: [code, name].filter(Boolean).join(" — "),
             count: t.totalCases ?? 0,
+            percentageShare: t.percentageShare,
           };
         })
-      : diagnosisCounts.map((d) => ({ key: d.id, label: `${d.code} — ${d.description}`, count: d.count }))
+      : diagnosisCounts.map((d) => ({
+          key: d.id,
+          label: `${d.code} — ${d.description}`,
+          count: d.count,
+          percentageShare: undefined as number | undefined,
+        }))
   ).filter((row) => row.label.length > 0);
 
-  const mcuByType = ["Pre-Employment", "Periodic", "Return to Work", "Special"].map((type) => ({
+  const mcuByType = [
+    "Pre-Employment",
+    "Periodic",
+    "Return to Work",
+    "Special",
+    "Offshore Clearance",
+  ].map((type) => ({
     type,
     count: scopedMcus.filter((m) => m.type === type).length,
   }));
@@ -287,12 +421,77 @@ export default function ReportsPage() {
             )}
           </p>
         </div>
-        <Can action="reports.export">
-          <Button variant="outline" onClick={handleExport} loading={exporting} disabled={exporting || loading}>
-            <Download className="size-4" /> Ekspor PDF
-          </Button>
-        </Can>
+        {!isWorker && (
+          <div className="flex flex-wrap items-center gap-2">
+            {canDownloadExcel && (
+              <>
+                <Button
+                  variant="outline"
+                  onClick={() => void handleDirectExcel("clinic")}
+                  loading={excelBusy === "clinic"}
+                  disabled={excelBusy !== null || loading}
+                >
+                  <FileSpreadsheet className="size-4" /> Excel Klinik (.xlsx)
+                </Button>
+                <Button
+                  variant="outline"
+                  onClick={() => void handleDirectExcel("mcu")}
+                  loading={excelBusy === "mcu"}
+                  disabled={excelBusy !== null || loading}
+                >
+                  <FileSpreadsheet className="size-4" /> Excel MCU &amp; FTW (.xlsx)
+                </Button>
+              </>
+            )}
+            <Can action="reports.export">
+              <Button
+                variant="outline"
+                onClick={() => void handleExport()}
+                loading={exporting}
+                disabled={exporting || loading}
+              >
+                <Download className="size-4" /> Ekspor {exportFormat}
+              </Button>
+            </Can>
+          </div>
+        )}
       </div>
+
+      {!isWorker && definitions.length > 0 && (
+        <Can action="reports.export">
+          <Card>
+            <CardContent className="grid gap-3 p-4 sm:grid-cols-3">
+              <Select
+                label="Definisi Laporan Terjadwal"
+                value={selectedDefId || definitions[0]?.id || ""}
+                onChange={(e) => setSelectedDefId(e.target.value)}
+                options={definitions.map((d) => ({
+                  value: d.id,
+                  label: `${d.name ?? d.code ?? d.id}`,
+                }))}
+              />
+              <Select
+                label="Format Ekspor"
+                value={exportFormat}
+                onChange={(e) =>
+                  setExportFormat(e.target.value as "XLSX" | "CSV" | "PDF")
+                }
+                options={[
+                  { value: "XLSX", label: "Excel (.xlsx)" },
+                  { value: "CSV", label: "CSV (.csv)" },
+                  { value: "PDF", label: "PDF (.pdf)" },
+                ]}
+              />
+              <div className="flex items-end">
+                <p className="text-xs text-muted-foreground">
+                  Medical Data Firewall otomatis menghapus kolom klinis pada laporan
+                  Excel untuk peran non-medis (HR/HSE).
+                </p>
+              </div>
+            </CardContent>
+          </Card>
+        </Can>
+      )}
 
       {!isWorker && (
         <Card>
@@ -376,8 +575,18 @@ export default function ReportsPage() {
       )}
 
       {exportMsg && (
-        <div role="status" className="rounded-xl bg-muted p-3 text-sm text-text-secondary">
-          {exportMsg}
+        <div role="status" className="rounded-xl bg-muted p-3 text-sm text-text-secondary space-y-1">
+          <p>{exportMsg}</p>
+          {lastDownloadMeta?.watermark && (
+            <p className="text-xs text-muted-foreground">
+              Audit Watermark — Dicetak oleh:{" "}
+              <strong>{lastDownloadMeta.watermark.printedBy ?? "—"}</strong> · Waktu:{" "}
+              {formatDateTime(lastDownloadMeta.watermark.printedAt ?? "")} · Ref:{" "}
+              <span className="font-mono">
+                {lastDownloadMeta.watermark.auditRef ?? "—"}
+              </span>
+            </p>
+          )}
         </div>
       )}
 
@@ -590,12 +799,12 @@ export default function ReportsPage() {
               </Card>
             )}
 
-            {showDiagnosisMetrics && (
+            {showTopDiseasesCard && (
               <Card>
                 <CardHeader>
                   <CardTitle className="flex items-center gap-2">
                     <TrendingUp className="size-5 text-info-600" aria-hidden="true" />
-                    Top 10 Diagnosis
+                    Top 10 Morbidity (Agregat &amp; Anonim)
                   </CardTitle>
                 </CardHeader>
                 <CardContent>
@@ -606,15 +815,37 @@ export default function ReportsPage() {
                       description="Data akan muncul setelah ada kunjungan dengan diagnosis ICD-10."
                     />
                   ) : (
-                    <div className="space-y-2">
-                      {topRows.map((d) => (
-                        <div key={d.key} className="flex items-center justify-between gap-3 text-sm">
-                          <span className="min-w-0 truncate text-text-secondary" title={d.label}>
-                            {d.label}
-                          </span>
-                          <Badge variant="info">{d.count}</Badge>
-                        </div>
-                      ))}
+                    <div className="space-y-3">
+                      {topDiseasesMeta?.totalSampledCases != null && (
+                        <p className="text-xs text-muted-foreground">
+                          Total kasus tersampel:{" "}
+                          <strong className="text-foreground">
+                            {topDiseasesMeta.totalSampledCases}
+                          </strong>
+                        </p>
+                      )}
+                      <div className="space-y-2">
+                        {topRows.map((d) => (
+                          <div key={d.key} className="flex items-center justify-between gap-3 text-sm">
+                            <span className="min-w-0 truncate text-text-secondary" title={d.label}>
+                              {d.label}
+                            </span>
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              {d.percentageShare != null && (
+                                <span className="text-xs text-muted-foreground">
+                                  {d.percentageShare.toFixed(1)}%
+                                </span>
+                              )}
+                              <Badge variant="info">{d.count}</Badge>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                      {topDiseasesMeta?.anonymityDeclaration && (
+                        <p className="rounded-lg bg-muted p-2 text-[11px] text-muted-foreground">
+                          {topDiseasesMeta.anonymityDeclaration}
+                        </p>
+                      )}
                     </div>
                   )}
                 </CardContent>

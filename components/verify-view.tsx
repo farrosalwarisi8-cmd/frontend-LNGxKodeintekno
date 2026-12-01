@@ -141,8 +141,46 @@ export function VerifyView({ token }: { token: string }) {
 
               {view.showAsValid && result && (
                 <>
+                  <div className="flex flex-wrap items-center justify-center gap-2 pb-1">
+                    {result.isCertifiedPsre === false ||
+                    result.verificationTier === "INTERNAL_NON_CERTIFIED" ||
+                    result.signatureType === "INTERNAL_PIN" ? (
+                      <Badge variant="outline" className="bg-warning-50 text-warning-800 border-warning-300">
+                        TTE Internal — Non-PSrE / Sementara
+                      </Badge>
+                    ) : result.isCertifiedPsre === true ||
+                      result.verificationTier === "CERTIFIED_PSRE" ||
+                      result.signatureType === "CERTIFIED_PSRE" ? (
+                      <Badge variant="outline" className="bg-success-soft text-success">
+                        <BadgeCheck className="size-3.5" aria-hidden="true" />
+                        TTE Tersertifikasi PSrE
+                      </Badge>
+                    ) : null}
+                  </div>
+
+                  {result.legalNotice && (
+                    <div
+                      className="rounded-xl border border-warning-200 bg-warning-50 p-3 text-xs text-warning-800"
+                      role="note"
+                    >
+                      {result.legalNotice}
+                    </div>
+                  )}
+
                   <Row label="Jenis Dokumen" value={result.documentType ?? ""} />
                   <Row label="Nomor Dokumen" value={result.documentNumber ?? ""} />
+                  {result.signatureType && (
+                    <Row
+                      label="Jenis Tanda Tangan"
+                      value={
+                        result.signatureType === "INTERNAL_PIN"
+                          ? "INTERNAL_PIN (Non-PSrE / Sementara)"
+                          : result.signatureType === "CERTIFIED_PSRE"
+                            ? "CERTIFIED_PSRE (Tersertifikasi PSrE)"
+                            : result.signatureType
+                      }
+                    />
+                  )}
                   <Row label="Tanggal Terbit" value={formatDateTime(result.issuedAt)} />
                   <Row label="Waktu Tanda Tangan" value={formatDateTime(result.signedAt ?? undefined)} />
                   <Row label="Serial Sertifikat" value={result.certificateSerial ?? ""} />

@@ -82,6 +82,31 @@ export interface BackendDaTestsResponse {
   };
 }
 
+export interface BackendCustodyAuditTrailItem {
+  step: number;
+  eventId: string;
+  fromParty: string;
+  toParty: string;
+  action: string;
+  eventAt: string;
+  signatureHash: string;
+  isValid: boolean;
+}
+
+export interface BackendCustodyVerification {
+  sampleId?: string;
+  sampleNo?: string;
+  isValid?: boolean;
+  /** Backwards-compatible alias if older payload uses `valid`. */
+  valid?: boolean;
+  totalEvents?: number;
+  brokenAtStep?: number | null;
+  brokenAtEventId?: string | null;
+  auditTrail?: BackendCustodyAuditTrailItem[];
+  entries?: BackendCustodyEntry[];
+  message?: string;
+}
+
 export type DaTestType =
   | "PRE_EMPLOYMENT"
   | "RANDOM_INSPECTION"
@@ -103,7 +128,19 @@ export const daService = {
     if (params?.patientId) qs.set("patientId", params.patientId);
     if (params?.search) qs.set("search", params.search);
     const query = qs.toString();
-    return apiClient.get<BackendDaTestsResponse>(`/da/tests${query ? `?${query}` : ""}`);
+    const res = await apiClient.getPaged<BackendDaTest[]>(
+      `/da/tests${query ? `?${query}` : ""}`
+    );
+    const rows = Array.isArray(res.data) ? res.data : [];
+    return {
+      data: rows,
+      meta: {
+        total: res.meta?.total ?? rows.length,
+        page: res.meta?.page ?? params?.page ?? 1,
+        limit: res.meta?.limit ?? params?.limit ?? 20,
+        totalPages: res.meta?.totalPages ?? 1,
+      },
+    };
   },
 
   async getTest(id: string): Promise<BackendDaTest> {
@@ -147,12 +184,10 @@ export const daService = {
     });
   },
 
-  async verifyCustody(sampleId: string): Promise<{
-    valid: boolean;
-    entries?: BackendCustodyEntry[];
-    message?: string;
-  }> {
-    return apiClient.get(`/da/samples/${sampleId}/verify-custody`);
+  async verifyCustody(sampleId: string): Promise<BackendCustodyVerification> {
+    return apiClient.get<BackendCustodyVerification>(
+      `/da/samples/${sampleId}/verify-custody`
+    );
   },
 
   async submitResults(

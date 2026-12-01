@@ -20,9 +20,14 @@ export const OFFLINE_DB_VERSION = 1;
 /** Kunci lama (localStorage) yang dimigrasikan otomatis sekali. */
 export const LEGACY_QUEUE_STORAGE_KEY = "kodein-klinik-offline-queue";
 
-/** Jenis data klinis yang boleh direkam saat offline. */
+/** Jenis data klinis yang boleh direkam saat offline (mencakup konstanta backend & legacy). */
 export type OfflineEntityType =
   | "VITAL_SIGN"
+  | "SOAP_NOTE"
+  | "CLINICAL_ENCOUNTER"
+  | "PHARMACY_DISPENSE"
+  | "FTW_ASSESSMENT"
+  | "PATIENT"
   | "SOAP_DRAFT"
   | "DISPENSING"
   | "EMERGENCY_NOTE"
@@ -259,6 +264,7 @@ export interface RegisteredDevice {
 
 export const DEVICE_META_KEY = "device-registration";
 export const LEGACY_MIGRATION_META_KEY = "legacy-queue-migrated";
+export const MASTER_DELTA_META_KEY = "master-data-delta";
 
 /**
  * Migrasi sekali dari antrean localStorage lama (`kodein-klinik-offline-queue`).

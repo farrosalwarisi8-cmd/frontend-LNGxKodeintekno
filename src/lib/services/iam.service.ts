@@ -54,24 +54,39 @@ export interface AuditChainResult {
   message?: string;
 }
 
+export interface BackendRoleRow {
+  id: string;
+  code: string;
+  name: string;
+  data_scope?: string;
+  is_medical?: boolean;
+}
+
 export interface CreateUserInput {
   username: string;
   email: string;
   password: string;
   roleCode: string;
+  siteId?: string;
   siteCode?: string;
+  orgUnitId?: string;
+  organizationId?: string;
+  active?: boolean;
 }
 
 export interface UpdateUserInput {
+  email?: string;
   active?: boolean;
   roleCode?: string;
+  siteId?: string;
   siteCode?: string;
+  orgUnitId?: string;
+  newPassword?: string;
+  resetMfa?: boolean;
 }
 
 /**
- * Dilempar saat frontend memanggil operasi IAM user yang BELUM tersedia di
- * backend (mis. create/update user). Dipisahkan dari ApiError supaya UI dapat
- * menampilkan pesan kebijakan yang jelas, bukan 404 "Cannot POST" yang ambigu.
+ * Dipertahankan untuk kompatibilitas impor lama.
  */
 export class IamOperationUnsupportedError extends Error {
   constructor(operation: string, detail: string) {
@@ -83,33 +98,19 @@ export class IamOperationUnsupportedError extends Error {
 }
 
 export const iamService = {
-  /**
-   * CATATAN INTEGRASI (Modul 7 — IAM).
-   *
-   * Backend `iam/users` hanya menyediakan operasi BACA (`GET /iam/users`,
-   * `GET /iam/users/:id`) dan `POST /iam/users/:id/unlock`. Tidak ada
-   * `POST /iam/users` maupun `PATCH /iam/users/:id` (lihat API_ENDPOINTS.md
-   * §1.4–1.5.1 dan `users.controller.ts`). Karena itu pembuatan/penonaktifan
-   * akun ditolak lebih awal dengan pesan eksplisit — bukan request ke route
-   * yang tidak ada dan bukan pula fake success.
-   */
-  async createUser(input: CreateUserInput): Promise<BackendUserRow> {
-    // Input memang tidak dipakai — operasi selalu ditolak sebelum menyentuhnya.
-    void input;
-    throw new IamOperationUnsupportedError(
-      "createUser",
-      "backend belum mengekspos POST /iam/users (hanya GET /iam/users)."
-    );
+  /** GET /iam/users/roles — daftar master role RBAC backend. */
+  async listRoles(): Promise<BackendRoleRow[]> {
+    return apiClient.get<BackendRoleRow[]>("/iam/users/roles");
   },
 
+  /** POST /iam/users — membuat akun user baru dengan penugasan role & site. */
+  async createUser(input: CreateUserInput): Promise<BackendUserRow> {
+    return apiClient.post<BackendUserRow>("/iam/users", input);
+  },
+
+  /** PATCH /iam/users/:id — memperbarui role/site, status aktif, email, atau reset password/MFA. */
   async updateUser(id: string, input: UpdateUserInput): Promise<BackendUserRow> {
-    // Id & input memang tidak dipakai — operasi selalu ditolak sebelum menyentuhnya.
-    void id;
-    void input;
-    throw new IamOperationUnsupportedError(
-      "updateUser",
-      "backend belum mengekspos PATCH /iam/users/:id (hanya GET /iam/users dan POST /iam/users/:id/unlock)."
-    );
+    return apiClient.patch<BackendUserRow>(`/iam/users/${id}`, input);
   },
 
   /** POST /iam/users/:id/unlock — membuka akun yang terkunci (route backend nyata). */

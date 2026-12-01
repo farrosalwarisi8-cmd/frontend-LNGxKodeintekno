@@ -52,10 +52,12 @@ export default function VisitNewPage() {
   const [diastolic, setDiastolic] = useState("");
   const [heartRate, setHeartRate] = useState("");
   const [temperature, setTemperature] = useState("");
+  const [spo2, setSpo2] = useState("");
   const [weight, setWeight] = useState("");
   const [height, setHeight] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState("");
+  const [queueSuccess, setQueueSuccess] = useState<string | null>(null);
 
   const selectedEmployee = employees.find((e) => e.id === employeeId);
   const selectedLocation = locations.find((l) => l.id === locationId);
@@ -105,13 +107,16 @@ export default function VisitNewPage() {
         diastolicBp: Number(diastolic),
         pulse: Number(heartRate),
         temperature: temperature ? Number(temperature) : undefined,
+        spo2: spo2 ? Number(spo2) : undefined,
       });
 
-      // Simpan draf SOAP (keluhan = subjective, pemeriksaan awal = objective)
-      await encounterService.saveSoap(encounter.id, {
-        subjective: chiefComplaint,
-        objective: initialExam || undefined,
-      });
+      // Simpan draf SOAP hanya untuk peran dokter/admin (backend membatasi PUT /soap ke DOCTOR_OH, DOCTOR_CLINIC, SYSTEM_ADMIN)
+      if (role !== "perawat") {
+        await encounterService.saveSoap(encounter.id, {
+          subjective: chiefComplaint,
+          objective: initialExam || undefined,
+        });
+      }
 
       const visit: ClinicVisit = {
         id: encounter.id,
@@ -145,24 +150,58 @@ export default function VisitNewPage() {
     }
   };
 
+  const handleAdminQueueSubmit = async () => {
+    if (!employeeId) {
+      setSubmitError("Pasien wajib dipilih.");
+      return;
+    }
+    setSubmitting(true);
+    setSubmitError("");
+    setQueueSuccess(null);
+    try {
+      const ticket = await encounterService.createQueueTicket({
+        patientId: employeeId,
+        siteId: locationId || undefined,
+      });
+      setQueueSuccess(`Tiket antrean #${ticket.ticket_no} berhasil dibuat.`);
+      router.push("/visits/queue");
+    } catch (e) {
+      setSubmitError(e instanceof Error ? e.message : "Gagal mendaftarkan tiket antrean.");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   if (isClinicAdmin) {
     return (
       <div className="mx-auto max-w-2xl space-y-4">
         <div>
           <h1 className="text-2xl font-semibold text-foreground">Kunjungan Baru</h1>
-          <p className="text-sm text-muted-foreground">Registrasi administratif kunjungan klinik</p>
+          <p className="text-sm text-muted-foreground">Registrasi antrean administratif kunjungan klinik</p>
         </div>
         <Card className="space-y-4 p-6">
-          <p className="text-sm text-foreground" role="status">
-            Field klinis dibatasi untuk role Admin Klinik. Backend saat ini hanya menyediakan pembuatan encounter klinis, sehingga registrasi administratif belum dapat dikirim.
+          <p className="text-sm text-muted-foreground" role="status">
+            Field klinis (TTV & SOAP) dibatasi untuk role Admin Klinik. Daftarkan tiket antrean pasien di sini agar dapat dipanggil oleh petugas medis.
           </p>
+          <Select
+            label="Pasien"
+            value={employeeId}
+            onChange={(e) => setEmployeeId(e.target.value)}
+            placeholder={loadingPatients ? "Memuat pasien..." : "Pilih pasien"}
+            options={employees.map((e) => ({ value: e.id, label: `${e.fullName} (${e.employeeId})` }))}
+          />
+          <Select
+            label="Lokasi Klinik (opsional)"
+            value={locationId}
+            onChange={(e) => setLocationId(e.target.value)}
+            placeholder="Gunakan site default"
+            options={locations.map((l) => ({ value: l.id, label: l.name }))}
+          />
           {submitError && <p className="text-sm text-danger-700" role="alert">{submitError}</p>}
-          <Button disabled aria-describedby="visit-registration-blocker">
-            <Check className="size-4" /> Submit Kunjungan
+          {queueSuccess && <p className="text-sm text-success-700" role="status">{queueSuccess}</p>}
+          <Button onClick={handleAdminQueueSubmit} loading={submitting} disabled={!employeeId}>
+            <Check className="size-4" /> Daftarkan ke Antrean
           </Button>
-          <p id="visit-registration-blocker" className="text-xs text-muted-foreground">
-            BLOCKER BACKEND: diperlukan endpoint/operasi registrasi antrean tanpa keluhan, pemeriksaan, vital sign, atau SOAP.
-          </p>
         </Card>
       </div>
     );
@@ -360,6 +399,16 @@ export default function VisitNewPage() {
                 helper={VITAL_SPECS.weightKg.hint}
               />
             </div>
+            <Input
+              label="Saturasi Oksigen / SpO2 (%) — opsional"
+              type="number"
+              inputMode="numeric"
+              min={50}
+              max={100}
+              value={spo2}
+              onChange={(e) => setSpo2(e.target.value)}
+              placeholder="98"
+            />
             {vitalWarningCount(vitals) > 0 && (
               <div className="rounded-xl bg-warning-50 p-3 text-sm text-warning-700" role="status">
                 {vitalWarningCount(vitals)} nilai perlu perhatian — data tetap dapat disimpan.

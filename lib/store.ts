@@ -205,11 +205,17 @@ interface AppState {
     ok: boolean;
     mfaRequired?: boolean;
     mfaSetupRequired?: boolean;
+    mfaSetupToken?: string;
     userId?: string;
     mfaMethod?: string;
     error?: string;
   }>
   verifyMfa: (userId: string, code: string) => Promise<{ ok: boolean; error?: string }>
+  completeMfaSetup: (
+    secret: string,
+    code: string,
+    setupToken: string
+  ) => Promise<{ ok: boolean; error?: string }>
   logout: () => void
   setOrgScope: (scope: OrgScope) => void
   /**
@@ -376,6 +382,7 @@ export const useStore = create<AppState>()(
               ok: false,
               mfaRequired: true,
               mfaSetupRequired: res.mfaSetupRequired === true,
+              mfaSetupToken: res.mfaSetupToken,
               userId: res.userId,
               mfaMethod: res.mfaMethod,
             }
@@ -403,6 +410,22 @@ export const useStore = create<AppState>()(
           return { ok: false, error: "Verifikasi MFA gagal." }
         } catch (e) {
           return { ok: false, error: e instanceof Error ? e.message : "Kode MFA salah." }
+        }
+      },
+
+      completeMfaSetup: async (secret, code, setupToken) => {
+        try {
+          const res = await authService.enableMfa(secret, code, setupToken)
+          if (res.accessToken && res.user) {
+            commitSession(set, res.user)
+            return { ok: true }
+          }
+          return { ok: false, error: res.message ?? "Aktivasi MFA gagal." }
+        } catch (e) {
+          return {
+            ok: false,
+            error: e instanceof Error ? e.message : "Kode TOTP tidak valid.",
+          }
         }
       },
 

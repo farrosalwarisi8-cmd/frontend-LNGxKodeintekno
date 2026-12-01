@@ -149,6 +149,8 @@ export interface PersonListItem {
   maskedIdentifier?: string | null;
 }
 
+export type PatientType = "PERMANENT_EMPLOYEE" | "CONTRACTOR" | "EXPATRIATE" | "VISITOR";
+
 export interface CreatePersonDraft {
   fullName: string;
   identifierType: IdentifierType;
@@ -156,9 +158,11 @@ export interface CreatePersonDraft {
   birthDate: string;
   sex: Sex;
   employeeNo: string;
+  patientType?: PatientType;
   organizationId: string;
   orgUnitId: string;
   siteId: string;
+  siteCode?: string;
   jobTaskId?: string;
   employmentStatus: "ACTIVE" | "INACTIVE";
   joinDate: string;
@@ -178,6 +182,8 @@ export interface CreatedPersonResult {
   consentStatus: ConsentStatus;
   consentLink: string;
   deliveryStatus: "SIMULATED_SENT" | "SIMULATED_FAILED";
+  /** Status pengiriman nyata dari MailService backend (`SENT` | `MOCK_SENT`). */
+  backendDeliveryStatus?: "SENT" | "MOCK_SENT" | "FAILED";
   /** Pesan error backend saat pengiriman consent gagal (agar tidak disembunyikan UI). */
   deliveryError?: string;
 }

@@ -5,7 +5,6 @@ import { useRouter } from "next/navigation";
 import { Bell, CheckCheck, RefreshCw } from "lucide-react";
 import { useStore, useCurrentUser } from "@/lib/store";
 import { syncNotifications, useSyncedModules } from "@/lib/remote-sync";
-import { useDemoMode } from "@/lib/demo-role";
 import { notificationService } from "@/lib/services/notification.service";
 import {
   formatBadgeCount,
@@ -29,8 +28,6 @@ type FetchState = "idle" | "loading" | "error";
  */
 export function NotificationBell() {
   const user = useCurrentUser();
-  // Pekerja hanya melihat data pribadi: notifikasi sistem tidak ditampilkan.
-  const { role } = useDemoMode();
   const notifications = useStore((s) => s.notifications);
   const markReadStore = useStore((s) => s.markNotificationRead);
   const router = useRouter();
@@ -119,7 +116,7 @@ export function NotificationBell() {
       });
   };
 
-  if (!user || role === "pekerja") return null;
+  if (!user) return null;
 
   return (
     <div className="relative">
@@ -228,6 +225,20 @@ export function NotificationBell() {
               ))}
             </ul>
           )}
+
+          <div className="mt-3 border-t border-border pt-2">
+            <Button
+              variant="ghost"
+              size="sm"
+              className="w-full"
+              onClick={() => {
+                setOpen(false);
+                router.push("/my/notifications");
+              }}
+            >
+              Lihat semua notifikasi
+            </Button>
+          </div>
         </div>
       )}
     </div>

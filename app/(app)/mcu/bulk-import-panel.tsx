@@ -1,59 +1,83 @@
 "use client";
 
 /**
- * Panel impor massal siklus MCU — endpoint backend
- *   POST /api/v1/mcu/cycles/bulk-import           (enqueue job)
- *   GET  /api/v1/mcu/cycles/bulk-import/:jobId/status  (poll progres)
- *
- * Backend menjalankan impor secara asinkron: POST hanya mengembalikan
- * `jobId` + status `QUEUED`, progres dibaca dari endpoint status. Panel ini
- * melakukan polling sampai status terminal (COMPLETED/FAILED) dengan batas
- * waktu agar tidak menggantung tanpa henti.
+ * Panel impor massal siklus MCU — endpoint backend nyata:
+ *   POST /api/v1/mcu/cycles/bulk-import               (multipart .csv / .xlsx)
+ *   GET  /api/v1/mcu/cycles/bulk-import/:jobId/status (status hasil job)
  */
 
-import { Can } from "@/components/can";
-import { useCallback, useEffect, useState } from "react";
+import { useCan } from "@/components/can";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Card, CardContent } from "@/shared/components/design-system/card";
 import { Badge } from "@/shared/components/design-system/badge";
 import { Button } from "@/shared/components/design-system/button";
 import { Skeleton } from "@/shared/components/design-system/skeleton";
 import { formatDate } from "@/lib/format";
+import { syncMcu } from "@/lib/remote-sync";
 import { mcuService, type BulkImportJobStatus } from "@/lib/services/mcu.service";
-import { FileUp, Loader2, RefreshCw } from "lucide-react";
+import { Download, FileUp, Loader2, RefreshCw } from "lucide-react";
 
-/** Status job yang dianggap selesai (tidak dipoll lagi). */
 const TERMINAL_STATUSES = new Set(["COMPLETED", "FAILED", "ERROR"]);
-
-/** Batas polling (ms) — mencegah request berjalan tanpa henti. */
 const POLL_TIMEOUT_MS = 120_000;
 const POLL_INTERVAL_MS = 3000;
 
 export default function McuBulkImportPanel() {
+  const can = useCan();
+  const canBulkImport =
+    can("mcu.create") || can("mcu.review") || can("people.create") || can("users.manage");
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [jobId, setJobId] = useState<string | null>(null);
   const [job, setJob] = useState<BulkImportJobStatus | null>(null);
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
 
+  const downloadTemplate = () => {
+    const csv = [
+      "employeeNo,mcuType,examinationDate",
+      "LNG-2026-001,ANNUAL_PERIODIC,2026-12-01",
+      "LNG-2026-002,SPECIAL_HAZARD,2026-12-01",
+    ].join("\n");
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "template-bulk-import-mcu.csv";
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   const startImport = useCallback(async () => {
+    if (!selectedFile) {
+      setError("Pilih berkas CSV (.csv) atau Excel (.xlsx) terlebih dahulu.");
+      return;
+    }
     setStarting(true);
     setError(null);
     setMessage(null);
     setJob(null);
     try {
-      const res = await mcuService.startBulkImport();
+      const res = await mcuService.startBulkImport(selectedFile);
       setJobId(res.jobId);
-      setMessage(res.message ?? "Impor massal MCU dimulai.");
+      setMessage(res.message ?? "Impor massal MCU diproses.");
+      if (TERMINAL_STATUSES.has((res.status ?? "").toUpperCase())) {
+        setJob(res);
+        if ((res.processed ?? 0) > 0) {
+          await syncMcu(1, 100).catch(() => undefined);
+        }
+      }
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Gagal memulai impor massal.");
+      setError(e instanceof Error ? e.message : "Gagal memproses impor massal.");
     } finally {
       setStarting(false);
     }
-  }, []);
+  }, [selectedFile]);
 
-  // Polling status job: berhenti pada status terminal atau batas waktu.
+  // Poll bila job belum terminal
   useEffect(() => {
     if (!jobId) return;
+    if (job && TERMINAL_STATUSES.has((job.status ?? "").toUpperCase())) return;
     let cancelled = false;
     const startedAt = Date.now();
 
@@ -62,7 +86,12 @@ export default function McuBulkImportPanel() {
         const status = await mcuService.getBulkImportStatus(jobId);
         if (cancelled) return;
         setJob(status);
-        if (TERMINAL_STATUSES.has((status.status ?? "").toUpperCase())) return;
+        if (TERMINAL_STATUSES.has((status.status ?? "").toUpperCase())) {
+          if ((status.processed ?? 0) > 0) {
+            await syncMcu(1, 100).catch(() => undefined);
+          }
+          return;
+        }
       } catch (e) {
         if (cancelled) return;
         setError(e instanceof Error ? e.message : "Gagal membaca status impor.");
@@ -80,7 +109,7 @@ export default function McuBulkImportPanel() {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [jobId]);
+  }, [jobId, job]);
 
   const isRunning =
     job !== null && !TERMINAL_STATUSES.has((job.status ?? "").toUpperCase());
@@ -91,24 +120,53 @@ export default function McuBulkImportPanel() {
         <div className="space-y-1">
           <h2 className="text-sm font-semibold text-foreground">Impor Massal MCU</h2>
           <p className="text-xs text-muted-foreground">
-            Kirim impor MCU massal (Excel/CSV) ke antrean backend, lalu pantau
-            progres job sampai selesai.
+            Unggah berkas CSV (.csv) atau Excel (.xlsx) berisi kolom{" "}
+            <code className="font-mono">employeeNo,mcuType,examinationDate</code> untuk membuat
+            siklus MCU secara massal ke database.
           </p>
         </div>
-        <Can action="mcu.create">
-          <Button variant="outline" onClick={startImport} disabled={starting || isRunning}>
-            {starting || isRunning ? (
-              <Loader2 className="size-4 animate-spin" />
-            ) : (
-              <FileUp className="size-4" />
-            )}
-            {starting ? "Mengirim..." : "Mulai Impor"}
+        <div className="flex flex-wrap items-center gap-2">
+          <Button type="button" variant="ghost" size="sm" onClick={downloadTemplate}>
+            <Download className="size-4" />
+            Template CSV
           </Button>
-        </Can>
+          {canBulkImport && (
+            <>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".csv,.xlsx,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                onChange={(e) => {
+                  setSelectedFile(e.target.files?.[0] ?? null);
+                  setError(null);
+                }}
+                aria-label="Pilih berkas CSV atau Excel impor MCU"
+                data-testid="mcu-bulk-import-file"
+                className="text-xs text-muted-foreground file:mr-2 file:rounded-lg file:border file:border-border file:bg-card file:px-2.5 file:py-1.5 file:text-xs file:font-medium"
+              />
+              <Button
+                variant="outline"
+                onClick={() => void startImport()}
+                disabled={starting || isRunning || !selectedFile}
+                data-testid="mcu-bulk-import-submit"
+              >
+                {starting || isRunning ? (
+                  <Loader2 className="size-4 animate-spin" />
+                ) : (
+                  <FileUp className="size-4" />
+                )}
+                {starting ? "Memproses..." : "Mulai Impor"}
+              </Button>
+            </>
+          )}
+        </div>
       </div>
 
       {error && (
-        <div className="mt-3 rounded-xl border border-danger-200 bg-danger-50 p-3 text-sm text-danger-700">
+        <div
+          className="mt-3 rounded-xl border border-danger-200 bg-danger-50 p-3 text-sm text-danger-700"
+          role="alert"
+        >
           {error}
         </div>
       )}
@@ -145,7 +203,7 @@ export default function McuBulkImportPanel() {
               <dd>{job.totalRows ?? 0}</dd>
             </div>
             <div>
-              <dt className="font-medium text-foreground">Diproses</dt>
+              <dt className="font-medium text-foreground">Berhasil disimpan</dt>
               <dd>{job.processed ?? 0}</dd>
             </div>
             <div>
@@ -155,9 +213,15 @@ export default function McuBulkImportPanel() {
           </dl>
           {Array.isArray(job.errors) && job.errors.length > 0 && (
             <ul className="list-disc space-y-1 pl-5 text-xs text-danger-600">
-              {job.errors.map((err, i) => (
-                <li key={i}>{typeof err === "string" ? err : JSON.stringify(err)}</li>
-              ))}
+              {job.errors.map((err, i) => {
+                const label =
+                  typeof err === "object" && err !== null && "row" in err && "message" in err
+                    ? `Baris ${(err as { row: number }).row}: ${(err as { message: string }).message}`
+                    : typeof err === "string"
+                      ? err
+                      : JSON.stringify(err);
+                return <li key={i}>{label}</li>;
+              })}
             </ul>
           )}
         </CardContent>

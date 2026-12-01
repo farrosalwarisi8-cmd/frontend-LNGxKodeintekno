@@ -9,7 +9,11 @@
  * `POST /da/tests/:id/certificate` TIDAK dipakai A3: penerbitan sertifikat
  * D&A adalah bagian alur tanda tangan (A4).
  */
-import { daService, type BackendDaTest } from "@/lib/services/da.service";
+import {
+  daService,
+  type BackendCustodyVerification,
+  type BackendDaTest,
+} from "@/lib/services/da.service";
 
 export interface DnaTestQuery {
   page?: number;
@@ -26,8 +30,21 @@ export async function fetchDnaTests(query: DnaTestQuery = {}): Promise<BackendDa
     limit: query.limit ?? 100,
     status: query.status,
     patientId: query.patientId,
+    search: query.search,
   });
   return res.data ?? [];
+}
+
+/** Ambil detail satu tes D&A dari server (`GET /da/tests/:id`). */
+export async function fetchDnaTestDetail(testId: string): Promise<BackendDaTest> {
+  return daService.getTest(testId);
+}
+
+/** Verifikasi integritas HMAC-SHA256 chain of custody (`GET /da/samples/:id/verify-custody`). */
+export async function verifySampleCustody(
+  sampleId: string
+): Promise<BackendCustodyVerification> {
+  return daService.verifyCustody(sampleId);
 }
 
 /** Tambahkan kejadian chain of custody (append-only). */

@@ -1,31 +1,37 @@
 "use client";
 
-import { useCallback, useMemo, useRef, useState } from "react";
-import { useStore } from "@/lib/store";
-import {
-  syncMasterData,
-  syncPatients,
-  syncQueues,
-  useSyncedModules,
-} from "@/lib/remote-sync";
+import { useCallback, useEffect, useState } from "react";
 import {
   encounterService,
+  type BackendEncounter,
   type BackendOutsideTreatment,
 } from "@/lib/services/encounter.service";
-import { patientService } from "@/lib/services/patient.service";
-import type { ClinicVisit } from "@/lib/types";
 import { Card } from "@/shared/components/design-system/card";
 import { Badge } from "@/shared/components/design-system/badge";
 import { Button } from "@/shared/components/design-system/button";
 import { Input } from "@/shared/components/design-system/input";
-import { Avatar } from "@/shared/components/design-system/avatar";
-import { formatDate } from "@/lib/format";
-import { Search, Stethoscope, ReceiptText, FileText } from "lucide-react";
+import { Select } from "@/shared/components/design-system/select";
+import { Modal } from "@/shared/components/design-system/modal";
+import { EmptyState } from "@/shared/components/design-system/empty-state";
+import { ErrorState } from "@/shared/components/design-system/error-state";
+import { Skeleton } from "@/shared/components/design-system/skeleton";
+import { formatDate, formatDateTime } from "@/lib/format";
+import {
+  Search,
+  Stethoscope,
+  ReceiptText,
+  FileText,
+  Plus,
+  Pencil,
+  Trash2,
+  Eye,
+  ChevronLeft,
+  ChevronRight,
+} from "lucide-react";
 import { useI18n } from "@/lib/i18n";
 
 const rupiahFormatter = new Intl.NumberFormat("id-ID");
 
-/** "1.250.000" → 1250000 (hanya digit, aman untuk input terkendali). */
 function parseRupiah(value: string): number {
   const digits = value.replace(/\D/g, "");
   return digits ? Number(digits) : 0;
@@ -36,36 +42,29 @@ function formatRupiahInput(value: string): string {
   return amount === 0 ? "" : rupiahFormatter.format(amount);
 }
 
-function formatRupiah(amount?: number | null): string {
-  if (amount === undefined || amount === null) return "—";
-  return `Rp ${rupiahFormatter.format(amount)}`;
+function formatRupiah(amount?: number | string | null): string {
+  if (amount === undefined || amount === null || amount === "") return "—";
+  const num = Number(amount);
+  return Number.isFinite(num) ? `Rp ${rupiahFormatter.format(num)}` : "—";
 }
 
 export default function OutsideTreatmentPage() {
   const { t: translate } = useI18n();
-  const visits = useStore((s) => s.visits);
-  const employees = useStore((s) => s.employees);
-  const updateVisit = useStore((s) => s.updateVisit);
 
-  const { loading, error, refetch } = useSyncedModules(async () => {
-    await syncPatients(1, 100);
-    await syncQueues();
-    await syncMasterData();
-  });
+  const [records, setRecords] = useState<BackendOutsideTreatment[]>([]);
+  const [encounters, setEncounters] = useState<BackendEncounter[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [page, setPage] = useState(1);
+  const [totalPages, setTotalPages] = useState(1);
+  const [total, setTotal] = useState(0);
 
-  const [search, setSearch] = useState("");
-  const [selectedVisitId, setSelectedVisitId] = useState<string | null>(null);
-  // Mengabaikan hasil resolve yang sudah basi bila pengguna cepat memilih
-  // kunjungan lain.
-  const selectionSeq = useRef(0);
-  const [encounterId, setEncounterId] = useState<string | null>(null);
-  const [resolving, setResolving] = useState(false);
-  const [resolveError, setResolveError] = useState<string | null>(null);
+  const [providerFilter, setProviderFilter] = useState("");
+  const [sickLetterFilter, setSickLetterFilter] = useState<"" | "true" | "false">("");
 
-  const [treatments, setTreatments] = useState<BackendOutsideTreatment[]>([]);
-  const [listLoading, setListLoading] = useState(false);
-  const [listError, setListError] = useState<string | null>(null);
-
+  const [showFormModal, setShowFormModal] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [encounterId, setEncounterId] = useState("");
   const [providerName, setProviderName] = useState("");
   const [diagnosis, setDiagnosis] = useState("");
   const [therapy, setTherapy] = useState("");
@@ -73,96 +72,48 @@ export default function OutsideTreatmentPage() {
   const [costInput, setCostInput] = useState("");
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
-  const [successMsg, setSuccessMsg] = useState<string | null>(null);
+  const [actionMsg, setActionMsg] = useState<string | null>(null);
 
-  const selectedVisit = visits.find((v) => v.id === selectedVisitId) ?? null;
-  const selectedEmployee = selectedVisit
-    ? employees.find((e) => e.id === selectedVisit.employeeId)
-    : null;
+  const [detailRecord, setDetailRecord] = useState<BackendOutsideTreatment | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailOpen, setDetailOpen] = useState(false);
 
-  const filteredVisits = useMemo(() => {
-    const needle = search.trim().toLowerCase();
-    const withPatient = visits.map((v) => ({
-      visit: v,
-      name: employees.find((e) => e.id === v.employeeId)?.fullName ?? "Pasien",
-    }));
-    if (!needle) return withPatient.slice(0, 30);
-    return withPatient
-      .filter(
-        ({ visit, name }) =>
-          name.toLowerCase().includes(needle) ||
-          visit.visitNumber.toLowerCase().includes(needle)
-      )
-      .slice(0, 30);
-  }, [visits, employees, search]);
-
-  /**
-   * Kunjungan dari antrean hanya membawa ticket id. Encounter backend dicari
-   * lewat profil pasien (unique constraint appointment_id) sebelum formulir
-   * berobat luar boleh dikirim.
-   */
-  const resolveEncounter = useCallback(
-    async (v: ClinicVisit): Promise<string | null> => {
-      if (v.encounterId) return v.encounterId;
-      if (!v.employeeId || !v.appointmentId) return null;
-      const encounters = await patientService.getClinicalEncounters(v.employeeId);
-      const existing = encounters.find((e) => e.appointment_id === v.appointmentId);
-      if (!existing) return null;
-      updateVisit(v.id, {
-        encounterId: existing.id,
-        recordStatus:
-          String(existing.status ?? "").toUpperCase() === "LOCKED" ? "LOCKED" : "DRAFT",
-        lockedAt: existing.locked_at ?? undefined,
+  const loadRecords = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await encounterService.listAllOutsideTreatments({
+        providerName: providerFilter.trim() || undefined,
+        hasSickLetter:
+          sickLetterFilter === "" ? undefined : sickLetterFilter === "true",
+        page,
+        limit: 20,
       });
-      return existing.id;
-    },
-    [updateVisit]
-  );
-
-  const loadTreatments = useCallback(async (id: string) => {
-    setListLoading(true);
-    setListError(null);
-    try {
-      setTreatments(await encounterService.listOutsideTreatments(id));
+      setRecords(res.data);
+      setTotal(res.meta?.total ?? res.data.length);
+      setTotalPages(Math.max(1, res.meta?.totalPages ?? 1));
     } catch (e) {
-      setTreatments([]);
-      setListError(
-        e instanceof Error ? e.message : translate("outside.historyLoadError")
-      );
+      setError(e instanceof Error ? e.message : "Gagal memuat data berobat luar.");
     } finally {
-      setListLoading(false);
+      setLoading(false);
     }
-  }, [translate]);
+  }, [providerFilter, sickLetterFilter, page]);
 
-  const handleSelectVisit = async (visit: ClinicVisit) => {
-    const seq = ++selectionSeq.current;
-    setSelectedVisitId(visit.id);
-    setEncounterId(null);
-    setTreatments([]);
-    setResolving(true);
-    setResolveError(null);
-    setFormError(null);
-    setSuccessMsg(null);
-    try {
-      const id = await resolveEncounter(visit);
-      if (seq !== selectionSeq.current) return;
-      setEncounterId(id);
-      if (!id) {
-        setResolveError(translate("outside.encounterUnavailable"));
-        return;
-      }
-      await loadTreatments(id);
-    } catch (e) {
-      if (seq !== selectionSeq.current) return;
-      setResolveError(
-        e instanceof Error ? e.message : translate("outside.encounterLoadError")
-      );
-    } finally {
-      if (seq === selectionSeq.current) setResolving(false);
-    }
-  };
+  useEffect(() => {
+    const timer = setTimeout(() => void loadRecords(), 0);
+    return () => clearTimeout(timer);
+  }, [loadRecords]);
+
+  useEffect(() => {
+    void encounterService
+      .listEncounters({ page: 1, limit: 50 })
+      .then((res) => setEncounters(res.data))
+      .catch(() => setEncounters([]));
+  }, []);
 
   const resetForm = () => {
+    setEditingId(null);
+    setEncounterId("");
     setProviderName("");
     setDiagnosis("");
     setTherapy("");
@@ -171,282 +122,360 @@ export default function OutsideTreatmentPage() {
     setFormError(null);
   };
 
+  const openCreate = () => {
+    resetForm();
+    setShowFormModal(true);
+  };
+
+  const openEdit = (item: BackendOutsideTreatment) => {
+    setEditingId(item.id);
+    setEncounterId(item.encounter_id ?? "");
+    setProviderName(item.provider_name ?? "");
+    setDiagnosis(item.diagnosis ?? "");
+    setTherapy(item.therapy ?? "");
+    setSickLetterNo(item.sick_letter_no ?? "");
+    setCostInput(item.cost_idr ? formatRupiahInput(String(item.cost_idr)) : "");
+    setFormError(null);
+    setShowFormModal(true);
+  };
+
+  const openDetail = async (id: string) => {
+    setDetailOpen(true);
+    setDetailLoading(true);
+    setDetailRecord(null);
+    try {
+      setDetailRecord(await encounterService.getOutsideTreatment(id));
+    } catch {
+      setDetailRecord(records.find((r) => r.id === id) ?? null);
+    } finally {
+      setDetailLoading(false);
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!encounterId) {
-      setFormError(translate("outside.encounterMissing"));
+    if (!editingId && !encounterId) {
+      setFormError(
+        "Encounter klinik wajib dipilih (backend mensyaratkan encounterId pada pencatatan berobat luar)."
+      );
       return;
     }
     if (!providerName.trim()) {
-      setFormError(translate("outside.providerRequired"));
+      setFormError("Nama fasilitas kesehatan eksternal wajib diisi.");
       return;
     }
     const costIdr = parseRupiah(costInput);
-    if (costInput && (!Number.isFinite(costIdr) || costIdr < 0)) {
-      setFormError(translate("outside.invalidCost"));
-      return;
-    }
-
     setSaving(true);
     setFormError(null);
-    setSuccessMsg(null);
+    setActionMsg(null);
     try {
-      await encounterService.addOutsideTreatment(encounterId, {
+      const payload = {
         providerName: providerName.trim(),
         diagnosis: diagnosis.trim() || undefined,
         therapy: therapy.trim() || undefined,
         sickLetterNo: sickLetterNo.trim() || undefined,
         costIdr: costInput ? costIdr : undefined,
-      });
-      setSuccessMsg("Entri berobat luar tersimpan.");
+      };
+      if (editingId) {
+        await encounterService.updateOutsideTreatment(editingId, payload);
+        setActionMsg("Catatan berobat luar berhasil diperbarui.");
+      } else {
+        await encounterService.createOutsideTreatment({
+          ...payload,
+          encounterId: encounterId || undefined,
+        });
+        setActionMsg("Catatan berobat luar baru tersimpan.");
+      }
+      setShowFormModal(false);
       resetForm();
-      await loadTreatments(encounterId);
+      await loadRecords();
     } catch (err) {
-      setFormError(
-        err instanceof Error ? err.message : translate("outside.saveFailed")
-      );
+      setFormError(err instanceof Error ? err.message : "Gagal menyimpan berobat luar.");
     } finally {
       setSaving(false);
     }
   };
 
+  const handleDelete = async (id: string) => {
+    setActionMsg(null);
+    try {
+      await encounterService.deleteOutsideTreatment(id);
+      setActionMsg("Catatan berobat luar dihapus.");
+      await loadRecords();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Gagal menghapus catatan.");
+    }
+  };
+
   return (
     <div className="space-y-4">
-      <div>
-        <h1 className="text-2xl font-semibold text-foreground">{translate("page.outsideTreatment.title")}</h1>
-        <p className="text-sm text-muted-foreground">
-          {translate("page.outsideTreatment.subtitle")}
-        </p>
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          <h1 className="text-2xl font-semibold text-foreground">
+            {translate("page.outsideTreatment.title")}
+          </h1>
+          <p className="text-sm text-muted-foreground">
+            {translate("page.outsideTreatment.subtitle")}
+          </p>
+        </div>
+        <Button onClick={openCreate}>
+          <Plus className="size-4" />
+          Catat Berobat Luar
+        </Button>
       </div>
 
-      {error && (
-        <div className="rounded-xl bg-danger-50 p-3 text-sm text-danger-700">
-          {translate("outside.loadError")}: {error}{" "}
-          <button className="underline" onClick={refetch}>
-            {translate("outside.retry")}
-          </button>
+      <Card className="p-4">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
+          <div className="flex-1">
+            <Input
+              placeholder="Cari nama rumah sakit / klinik eksternal..."
+              value={providerFilter}
+              onChange={(e) => {
+                setProviderFilter(e.target.value);
+                setPage(1);
+              }}
+              leftIcon={<Search />}
+            />
+          </div>
+          <Select
+            placeholder="Filter Surat Sakit"
+            value={sickLetterFilter}
+            onChange={(e) => {
+              setSickLetterFilter(e.target.value as "" | "true" | "false");
+              setPage(1);
+            }}
+            options={[
+              { value: "", label: "Semua Catatan" },
+              { value: "true", label: "Ada Surat Sakit (SKD)" },
+              { value: "false", label: "Tanpa Surat Sakit" },
+            ]}
+          />
+        </div>
+      </Card>
+
+      {actionMsg && (
+        <div className="rounded-xl bg-success-50 p-3 text-sm text-success-700">{actionMsg}</div>
+      )}
+      {error && <ErrorState title="Gagal memuat berobat luar" message={error} onRetry={loadRecords} />}
+
+      {loading && !error && (
+        <div className="space-y-3">
+          <Skeleton className="h-20 w-full" />
+          <Skeleton className="h-20 w-full" />
         </div>
       )}
 
-      <div className="grid gap-4 lg:grid-cols-[320px_1fr]">
-        <Card className="p-4">
-          <Input
-            placeholder="Cari nama pasien atau nomor kunjungan..."
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            leftIcon={<Search />}
-            aria-label="Cari kunjungan"
-          />
-          <div className="mt-3 max-h-[420px] space-y-2 overflow-y-auto">
-            {loading && (
-              <div className="h-16 animate-pulse rounded-xl bg-muted" />
-            )}
-            {!loading && filteredVisits.length === 0 && (
-              <p className="p-2 text-sm text-muted-foreground">
-                {translate("outside.noMatchingVisits")}
-              </p>
-            )}
-            {filteredVisits.map(({ visit, name }) => {
-              const active = visit.id === selectedVisitId;
-              return (
-                <button
-                  key={visit.id}
-                  type="button"
-                  onClick={() => void handleSelectVisit(visit)}
-                  aria-pressed={active}
-                  className={`flex w-full items-center gap-3 rounded-xl border p-3 text-left transition ${
-                    active
-                      ? "border-primary-300 bg-primary-50"
-                      : "border-border hover:bg-muted"
-                  }`}
-                >
-                  <Avatar name={name} />
-                  <span className="min-w-0">
-                    <span className="block truncate text-sm font-medium text-foreground">
-                      {name}
-                    </span>
-                    <span className="block truncate text-xs text-muted-foreground">
-                      {visit.visitNumber} · {formatDate(visit.date)}
-                    </span>
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        </Card>
+      {!loading && !error && records.length === 0 && (
+        <EmptyState
+          icon={Stethoscope}
+          title="Belum ada catatan berobat luar"
+          description="Catat rujukan luar, biaya medis eksternal, atau surat keterangan sakit (SKD)."
+        />
+      )}
 
-        <div className="space-y-4">
-          {!selectedVisit && (
-            <Card className="flex flex-col items-center gap-2 p-8 text-center">
-              <Stethoscope className="size-6 text-muted-foreground" aria-hidden="true" />
-              <p className="text-sm text-muted-foreground">
-                Pilih kunjungan di sebelah kiri untuk mencatat berobat luar.
-              </p>
-            </Card>
-          )}
-
-          {selectedVisit && (
-            <Card className="p-4">
-              <div className="mb-3 flex items-center gap-3">
-                <Avatar name={selectedEmployee?.fullName ?? "Pasien"} />
-                <div>
-                  <p className="font-medium text-foreground">
-                    {selectedEmployee?.fullName ?? "Pasien"}
-                  </p>
-                  <p className="text-xs text-muted-foreground">
-                    {selectedVisit.visitNumber} · {formatDate(selectedVisit.date)}
-                  </p>
-                </div>
-              </div>
-
-              {resolving && (
-                <p className="text-sm text-muted-foreground" role="status">
-                  Memuat encounter kunjungan...
-                </p>
-              )}
-              {resolveError && (
-                <p className="rounded-xl bg-warning-50 p-3 text-sm text-warning-700" role="status">
-                  {resolveError}
-                </p>
-              )}
-
-              <form className="mt-3 space-y-3" onSubmit={handleSubmit}>
-                <Input
-                  label="Fasilitas / penyedia layanan"
-                  value={providerName}
-                  onChange={(e) => setProviderName(e.target.value)}
-                  placeholder="cth. RS Umum Daerah"
-                  required
-                  disabled={!encounterId || saving}
-                />
-                <Input
-                  label="Diagnosis"
-                  value={diagnosis}
-                  onChange={(e) => setDiagnosis(e.target.value)}
-                  placeholder="cth. ISPA"
-                  disabled={!encounterId || saving}
-                />
-                <Input
-                  label="Terapi"
-                  value={therapy}
-                  onChange={(e) => setTherapy(e.target.value)}
-                  placeholder="cth. Antibiotik 5 hari"
-                  disabled={!encounterId || saving}
-                />
-                <Input
-                  label="Nomor surat sakit"
-                  value={sickLetterNo}
-                  onChange={(e) => setSickLetterNo(e.target.value)}
-                  placeholder="cth. SK/2026/001"
-                  disabled={!encounterId || saving}
-                />
-                <div>
-                  <label
-                    htmlFor="biaya-berobat-luar"
-                    className="mb-1 block text-sm font-medium text-text-secondary"
-                  >
-                    Biaya (Rupiah)
-                  </label>
-                  <div className="relative">
-                    <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-sm text-muted-foreground">
-                      Rp
-                    </span>
-                    <Input
-                      id="biaya-berobat-luar"
-                      className="pl-9"
-                      inputMode="numeric"
-                      value={costInput}
-                      onChange={(e) => setCostInput(formatRupiahInput(e.target.value))}
-                      placeholder="0"
-                      disabled={!encounterId || saving}
-                    />
-                  </div>
-                  {costInput && (
-                    <p className="mt-1 text-xs text-muted-foreground">
-                      {formatRupiah(parseRupiah(costInput))}
-                    </p>
-                  )}
-                </div>
-
-                {formError && (
-                  <p className="rounded-xl bg-danger-50 p-3 text-sm text-danger-700" role="alert">
-                    {formError}
-                  </p>
-                )}
-                {successMsg && (
-                  <p className="rounded-xl bg-success-50 p-3 text-sm text-success-700" role="status">
-                    {successMsg}
-                  </p>
-                )}
-
-                <div className="flex justify-end gap-2">
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    onClick={resetForm}
-                    disabled={saving}
-                  >
-                    Bersihkan
-                  </Button>
-                  <Button
-                    type="submit"
-                    loading={saving}
-                    disabled={saving || !encounterId || !providerName.trim()}
-                  >
-                    <FileText className="size-4" />
-                    Simpan entri
-                  </Button>
-                </div>
-              </form>
-            </Card>
-          )}
-
-          {selectedVisit && encounterId && (
-            <Card className="p-4">
-              <div className="mb-2 flex items-center gap-2">
-                <ReceiptText className="size-4 text-muted-foreground" aria-hidden="true" />
-                <h2 className="text-sm font-medium text-foreground">
-                  Riwayat berobat luar
-                </h2>
-                {treatments.length > 0 && (
-                  <Badge variant="info">{treatments.length} entri</Badge>
-                )}
-              </div>
-              {listLoading && (
-                <div className="h-16 animate-pulse rounded-xl bg-muted" />
-              )}
-              {listError && (
-                <p className="text-sm text-danger-700" role="alert">
-                  {listError}
-                </p>
-              )}
-              {!listLoading && !listError && treatments.length === 0 && (
-                <p className="text-sm text-muted-foreground">
-                  {translate("outside.emptyHistory")}
-                </p>
-              )}
-              <ul className="divide-y divide-border">
-                {treatments.map((t) => (
-                  <li key={t.id} className="py-2 text-sm">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
+      {!loading && !error && records.length > 0 && (
+        <>
+          <p className="text-sm text-muted-foreground">
+            {total} catatan (halaman {page}/{totalPages})
+          </p>
+          <div className="space-y-3">
+            {records.map((item) => (
+              <Card key={item.id} className="p-4">
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
                       <p className="font-medium text-foreground">
-                        {t.provider_name ?? "Fasilitas tidak dicatat"}
+                        {item.provider_name ?? "Faskes Eksternal"}
                       </p>
-                      <p className="font-medium text-foreground">
-                        {formatRupiah(t.cost_idr)}
-                      </p>
+                      {item.sick_letter_no && (
+                        <Badge variant="info">
+                          <FileText className="mr-1 size-3" />
+                          SKD: {item.sick_letter_no}
+                        </Badge>
+                      )}
+                      {item.cost_idr !== null && item.cost_idr !== undefined && (
+                        <Badge variant="outline">
+                          <ReceiptText className="mr-1 size-3" />
+                          {formatRupiah(item.cost_idr)}
+                        </Badge>
+                      )}
                     </div>
-                    <p className="text-xs text-muted-foreground">
-                      {t.diagnosis || "Tanpa diagnosis"} · {t.therapy || "Tanpa terapi"}
-                      {t.sick_letter_no ? ` · Surat sakit ${t.sick_letter_no}` : ""}
-                    </p>
-                  </li>
-                ))}
-              </ul>
-            </Card>
+                    {item.encounter?.patient && (
+                      <p className="text-xs text-muted-foreground">
+                        Pasien: {item.encounter.patient.full_name} (
+                        {item.encounter.patient.medical_record_no})
+                      </p>
+                    )}
+                    {item.diagnosis && (
+                      <p className="text-sm text-text-secondary">Diagnosis: {item.diagnosis}</p>
+                    )}
+                    {item.therapy && (
+                      <p className="text-xs text-muted-foreground">Terapi: {item.therapy}</p>
+                    )}
+                    {item.created_at && (
+                      <p className="text-xs text-muted-foreground">
+                        Dicatat {formatDate(item.created_at)}
+                      </p>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button variant="ghost" size="sm" onClick={() => void openDetail(item.id)}>
+                      <Eye className="size-3.5" />
+                      Detail
+                    </Button>
+                    <Button variant="outline" size="sm" onClick={() => openEdit(item)}>
+                      <Pencil className="size-3.5" />
+                      Edit
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => void handleDelete(item.id)}
+                    >
+                      <Trash2 className="size-3.5" />
+                      Hapus
+                    </Button>
+                  </div>
+                </div>
+              </Card>
+            ))}
+          </div>
+
+          {totalPages > 1 && (
+            <div className="flex items-center justify-end gap-2">
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={page <= 1}
+                onClick={() => setPage((p) => Math.max(1, p - 1))}
+              >
+                <ChevronLeft className="size-4" />
+                Sebelumnya
+              </Button>
+              <span className="text-xs text-muted-foreground">
+                {page} / {totalPages}
+              </span>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={page >= totalPages}
+                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+              >
+                Berikutnya
+                <ChevronRight className="size-4" />
+              </Button>
+            </div>
           )}
-        </div>
-      </div>
+        </>
+      )}
+
+      {showFormModal && (
+        <Modal
+          open
+          onClose={() => setShowFormModal(false)}
+          title={editingId ? "Ubah Catatan Berobat Luar" : "Catat Berobat Luar Baru"}
+        >
+          <form onSubmit={handleSubmit} className="space-y-3">
+            {!editingId && (
+              <Select
+                label="Encounter Klinik *"
+                placeholder={
+                  encounters.length === 0
+                    ? "Belum ada encounter klinik — buka encounter terlebih dahulu"
+                    : "Pilih encounter klinik..."
+                }
+                value={encounterId}
+                onChange={(e) => setEncounterId(e.target.value)}
+                options={encounters.map((enc) => ({
+                  value: enc.id,
+                  label: `${enc.patient?.full_name ?? "Pasien"} · ${enc.id.slice(0, 8)} (${enc.status})`,
+                }))}
+              />
+            )}
+            <Input
+              label="Nama RS / Klinik Eksternal *"
+              value={providerName}
+              onChange={(e) => setProviderName(e.target.value)}
+              placeholder="RS Pertamina Balikpapan"
+            />
+            <Input
+              label="Diagnosis Faskes Luar"
+              value={diagnosis}
+              onChange={(e) => setDiagnosis(e.target.value)}
+              placeholder="Gastroenteritis Akut"
+            />
+            <Input
+              label="Terapi / Obat yang Diberikan"
+              value={therapy}
+              onChange={(e) => setTherapy(e.target.value)}
+              placeholder="Oralit, Ciprofloxacin 500mg"
+            />
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Input
+                label="No. Surat Sakit (SKD)"
+                value={sickLetterNo}
+                onChange={(e) => setSickLetterNo(e.target.value)}
+                placeholder="SKD/2026/X/0842"
+              />
+              <Input
+                label="Biaya Medis (IDR)"
+                value={costInput}
+                onChange={(e) => setCostInput(formatRupiahInput(e.target.value))}
+                placeholder="850.000"
+              />
+            </div>
+            {formError && <p className="text-xs text-danger-600">{formError}</p>}
+            <div className="flex justify-end gap-2 pt-2">
+              <Button type="button" variant="ghost" onClick={() => setShowFormModal(false)}>
+                Batal
+              </Button>
+              <Button type="submit" loading={saving}>
+                {editingId ? "Simpan Perubahan" : "Simpan"}
+              </Button>
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {detailOpen && (
+        <Modal open onClose={() => setDetailOpen(false)} title="Detail Berobat Luar">
+          {detailLoading && <Skeleton className="h-32 w-full" />}
+          {!detailLoading && detailRecord && (
+            <dl className="space-y-3 text-sm">
+              <div>
+                <dt className="text-xs text-muted-foreground">Fasilitas Kesehatan</dt>
+                <dd className="font-medium text-foreground">{detailRecord.provider_name ?? "—"}</dd>
+              </div>
+              <div>
+                <dt className="text-xs text-muted-foreground">Diagnosis</dt>
+                <dd className="text-foreground">{detailRecord.diagnosis ?? "—"}</dd>
+              </div>
+              <div>
+                <dt className="text-xs text-muted-foreground">Terapi</dt>
+                <dd className="text-foreground">{detailRecord.therapy ?? "—"}</dd>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <dt className="text-xs text-muted-foreground">No. Surat Sakit</dt>
+                  <dd className="font-mono text-foreground">{detailRecord.sick_letter_no ?? "—"}</dd>
+                </div>
+                <div>
+                  <dt className="text-xs text-muted-foreground">Biaya (IDR)</dt>
+                  <dd className="font-medium text-foreground">
+                    {formatRupiah(detailRecord.cost_idr)}
+                  </dd>
+                </div>
+              </div>
+              {detailRecord.created_at && (
+                <div>
+                  <dt className="text-xs text-muted-foreground">Dicatat pada</dt>
+                  <dd className="text-foreground">{formatDateTime(detailRecord.created_at)}</dd>
+                </div>
+              )}
+            </dl>
+          )}
+        </Modal>
+      )}
     </div>
   );
 }

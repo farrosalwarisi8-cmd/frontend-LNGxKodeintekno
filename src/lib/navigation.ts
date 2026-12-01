@@ -83,6 +83,7 @@ export const NAVIGATION_ITEMS: NavigationItem[] = [
   { label: "Darurat", href: "/emergency", icon: "alert-triangle", permission: "view-emergency" },
   // System Administrator controls
   { label: "Sistem", href: "/system-config", icon: "settings", permission: "manage-system-config" },
+  { label: "Notifikasi & Eskalasi", href: "/notifications-admin", icon: "bell", permission: "manage-system-config" },
   { label: "Kunci API", href: "/api-keys", icon: "key", permission: "manage-api-keys" },
   { label: "Pemantauan TTE", href: "/tte", icon: "monitor", permission: "view-tte" },
   { label: "Mode Darurat", href: "/emergency-detail", icon: "alert-triangle", permission: "monitor-emergency" },
@@ -128,6 +129,8 @@ export const ROUTE_LABELS: Record<string, string> = {
   "/emergency": "Darurat",
   "/emergency-detail": "Mode Darurat",
   "/users": "Pengguna",
+  "/system-config": "Sistem",
+  "/notifications-admin": "Notifikasi & Eskalasi",
   "/api-keys": "Kunci API",
   "/tte": "Pemantauan TTE",
   "/master-data": "Data Induk",

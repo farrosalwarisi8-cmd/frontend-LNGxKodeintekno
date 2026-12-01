@@ -24,6 +24,8 @@ import type { BackendUserRow } from "@/lib/services/iam.service";
 
 export interface BackendInventoryItem {
   id: string;
+  medicationId?: string;
+  siteId?: string;
   medicationCode: string;
   genericName: string;
   strength?: string;
@@ -37,10 +39,53 @@ export interface BackendInventoryItem {
   nearestExpiryDate?: string | null;
 }
 
+export interface BackendMedication {
+  id: string;
+  code: string;
+  generic_name: string;
+  brand_name?: string | null;
+  strength?: string;
+  dosage_form?: string;
+  controlled?: boolean;
+  active?: boolean;
+}
+
+export interface ReceiveStockInput {
+  medicationId: string;
+  siteId: string;
+  batchNo: string;
+  expiryDate: string;
+  quantity: number;
+  unitCost?: number;
+  minimumStock?: number;
+  referenceNo?: string;
+}
+
+export interface BackendStockMovement {
+  id: string;
+  stockBatchId?: string;
+  batchNo?: string | null;
+  expiryDate?: string | null;
+  medicationId?: string | null;
+  medicationCode?: string | null;
+  genericName?: string | null;
+  siteId?: string | null;
+  siteName?: string | null;
+  movementType: "RECEIPT" | "DISPENSING" | "RETURN" | "EXPIRY_DISPOSAL" | "ADJUSTMENT" | string;
+  quantity: number;
+  referenceType?: string;
+  referenceId?: string | null;
+  movedAt: string;
+}
+
 export interface BackendPrescriptionItem {
   id: string;
   medication_id?: string;
   quantity?: number;
+  dose?: string | null;
+  frequency?: string | null;
+  route?: string | null;
+  instruction?: string | null;
   dosage?: string | null;
   medication?: {
     id?: string;
@@ -411,9 +456,49 @@ export function diffStockLedger(
 }
 
 export const pharmacyService = {
+  async listMedications(): Promise<BackendMedication[]> {
+    return apiClient.get<BackendMedication[]>("/pharmacy/medications");
+  },
+
   async getInventory(siteId?: string): Promise<BackendInventoryItem[]> {
     const qs = siteId ? `?siteId=${siteId}` : "";
     return apiClient.get<BackendInventoryItem[]>(`/pharmacy/inventory${qs}`);
+  },
+
+  async receiveStock(
+    input: ReceiveStockInput,
+    siteContext?: PharmacySiteContext
+  ): Promise<{
+    inventoryItem: { id: string; currentStock: number; genericName: string; siteName: string };
+    stockBatch: { id: string; batchNo: string; expiryDate: string; quantityAvailable: number };
+    stockMovement: { id: string; movementType: string; quantity: number };
+  }> {
+    const scope = await resolvePharmacySiteScope();
+    assertPharmacySite(scope, siteContext ?? { siteId: input.siteId });
+    return apiClient.post("/pharmacy/inventory/receive", input);
+  },
+
+  async getStockMovements(params?: {
+    siteId?: string;
+    medicationId?: string;
+    movementType?: string;
+    page?: number;
+    limit?: number;
+  }): Promise<{
+    data: BackendStockMovement[];
+    meta?: { page: number; limit: number; total: number; totalPages: number };
+  }> {
+    const qs = new URLSearchParams();
+    if (params?.siteId) qs.set("siteId", params.siteId);
+    if (params?.medicationId) qs.set("medicationId", params.medicationId);
+    if (params?.movementType) qs.set("movementType", params.movementType);
+    if (params?.page) qs.set("page", String(params.page));
+    if (params?.limit) qs.set("limit", String(params.limit));
+    const query = qs.toString();
+    const res = await apiClient.getPaged<BackendStockMovement[]>(
+      `/pharmacy/stock-movements${query ? `?${query}` : ""}`
+    );
+    return { data: res.data ?? [], meta: res.meta };
   },
 
   async getPendingPrescriptions(siteId?: string): Promise<BackendPrescription[]> {
@@ -483,7 +568,7 @@ export const pharmacyService = {
     quantity: number,
     reason: string,
     siteContext?: PharmacySiteContext
-  ): Promise<void> {
+  ): Promise<{ id?: string; dispensing_id?: string; stock_batch_id?: string; quantity?: number; reason?: string; returned_at?: string }> {
     const scope = await resolvePharmacySiteScope();
     // User site-scoped WAJIB menyertakan konteks site (fail-closed).
     if (!scope.unrestricted && !siteContext) {
@@ -495,32 +580,52 @@ export const pharmacyService = {
     if (siteContext) {
       assertPharmacySite(scope, siteContext);
     }
-    await apiClient.post("/pharmacy/returns", {
+    const created = await apiClient.post<{
+      id?: string;
+      dispensing_id?: string;
+      stock_batch_id?: string;
+      quantity?: number;
+      reason?: string;
+      returned_at?: string;
+    }>("/pharmacy/returns", {
       dispensingId,
       stockBatchId,
       quantity,
       reason,
     });
-    // Retur sukses tercatat di snapshot sesi agar halaman retur langsung
-    // menampilkan badge tanpa menunggu endpoint history backend.
     dispensingGuard.addReturn(dispensingId, {
-      id: `return-${Date.now()}`,
+      id: created?.id ?? `return-${Date.now()}`,
       dispensing_id: dispensingId,
       stock_batch_id: stockBatchId,
       quantity,
       reason,
-      returned_at: new Date().toISOString(),
+      returned_at: created?.returned_at ?? new Date().toISOString(),
     });
+    return created;
   },
 
   /**
-   * Riwayat dispensing — backend belum mengekspos
-   * `GET /pharmacy/dispensing/history`. Riwayat sesi ini direkonstruksi
-   * dari `DispensingGuard` (resep yang berhasil didispense sesi ini,
-   * diperkaya dari daftar pending sebelum didispense) sehingga halaman
-   * retur tetap dapat memilih baris dispensing tanpa request 404.
+   * Riwayat dispensing dari backend (`GET /pharmacy/dispensing/history`).
+   * Fallback ke `dispensingGuard` hanya bila endpoint tidak tersedia di mock test.
    */
-  async getDispensingHistory(): Promise<DispensingHistoryItem[]> {
+  async getDispensingHistory(
+    siteId?: string,
+    page = 1,
+    limit = 50
+  ): Promise<DispensingHistoryItem[]> {
+    try {
+      const qs = new URLSearchParams({ page: String(page), limit: String(limit) });
+      if (siteId) qs.set("siteId", siteId);
+      const res = await apiClient.getPaged<DispensingHistoryItem[]>(
+        `/pharmacy/dispensing/history?${qs.toString()}`
+      );
+      if (Array.isArray(res.data)) {
+        return res.data;
+      }
+    } catch {
+      /* fallback ke snapshot sesi jika dipanggil dalam mock tanpa rute history */
+    }
+
     const ids = dispensingGuard.dispensedIds();
     if (ids.length === 0) return [];
     const pending = await pharmacyService
@@ -528,14 +633,12 @@ export const pharmacyService = {
       .catch(() => [] as BackendPrescription[]);
     const byId = new Map(pending.map((p) => [p.id, p]));
     return ids.map((id) => {
-      // Snapshot saat dispense sukses lebih lengkap: resep sudah hilang dari
-      // daftar pending, sehingga batch/pasien hanya dapat diambil di sini.
       const record = dispensingGuard.recordFor(id);
       if (record) {
         return {
           id: record.dispensingId ?? `dispensing-${id}`,
           prescription_id: id,
-          status: "DISPENSED",
+          status: "FINAL",
           dispensed_at: record.dispensedAt,
           prescription: record.prescription ?? null,
           dispensing_items: record.dispensingItems,
@@ -546,7 +649,7 @@ export const pharmacyService = {
       return {
         id: `dispensing-${id}`,
         prescription_id: id,
-        status: "DISPENSED",
+        status: "FINAL",
         dispensed_at: new Date().toISOString(),
         prescription: p
           ? {

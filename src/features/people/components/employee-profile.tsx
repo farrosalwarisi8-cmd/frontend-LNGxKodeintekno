@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import Link from "next/link";
 import {
   ArrowLeft,
@@ -10,6 +10,9 @@ import {
   ShieldCheck,
   RefreshCw,
   CheckCircle2,
+  Stethoscope,
+  Upload,
+  Download,
 } from "lucide-react";
 import { usePerson } from "../hooks/use-person";
 import { Can, useCan } from "@/components/can";
@@ -18,8 +21,11 @@ import { useDemoMode } from "@/lib/demo-role";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge, ConsentStatusBadge, EmploymentStatusBadge } from "@/components/ui/badge";
-import { notificationService } from "@/lib/services/notification.service";
 import { patientService } from "@/lib/services/patient.service";
+import {
+  encounterService,
+  type BackendOutsideTreatment,
+} from "@/lib/services/encounter.service";
 import { Avatar } from "@/components/ui/avatar";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ErrorState } from "@/components/ui/error-state";
@@ -29,7 +35,7 @@ import { EmailPreview } from "./email-preview";
 import { maskIdentifier, maskEmail, maskPhone } from "@/shared/utils/masking";
 import { formatDate, formatDateTime } from "@/shared/utils/date";
 
-type Tab = "overview" | "identity" | "health" | "consent" | "documents" | "activity";
+type Tab = "overview" | "identity" | "health" | "outside" | "consent" | "documents" | "activity";
 
 export function EmployeeProfile({ patientId }: { patientId: string }) {
   const { data: person, loading, error, refetch } = usePerson(patientId);
@@ -37,39 +43,89 @@ export function EmployeeProfile({ patientId }: { patientId: string }) {
   const { role: effectiveRole } = useDemoMode();
   const [activeTab, setActiveTab] = useState<Tab>("overview");
   const [showEmailPreview, setShowEmailPreview] = useState(false);
+  const [outsideRecords, setOutsideRecords] = useState<BackendOutsideTreatment[]>([]);
+  const [outsideLoading, setOutsideLoading] = useState(false);
+  const [outsideError, setOutsideError] = useState<string | null>(null);
 
-  /**
-   * Status pengiriman consent diambil dari backend (notifikasi CONSENT_DISPATCHED).
-   * Endpoint `GET /patients/:id/profile` tidak menyertakan consent, dan tidak ada
-   * endpoint baca consent per pasien — jadi status "belum ada consent" tidak boleh
-   * disimpulkan dari ketiadaan field tersebut.
-   */
-  const [consentDispatch, setConsentDispatch] = useState<{ status: string; at?: string } | null>(null);
-  const [consentLoaded, setConsentLoaded] = useState(false);
+  const canViewOutsideTreatments = Boolean(
+    effectiveRole && hasPermission(effectiveRole, "view-clinical-notes")
+  );
+
+  useEffect(() => {
+    if (activeTab !== "outside" || !canViewOutsideTreatments) return;
+    let alive = true;
+    const timer = setTimeout(() => {
+      setOutsideLoading(true);
+      setOutsideError(null);
+      void encounterService
+        .listOutsideTreatmentsByPatient(patientId)
+        .then((rows) => {
+          if (alive) setOutsideRecords(rows);
+        })
+        .catch((e) => {
+          if (alive) {
+            setOutsideError(
+              e instanceof Error ? e.message : "Gagal memuat riwayat berobat luar."
+            );
+          }
+        })
+        .finally(() => {
+          if (alive) setOutsideLoading(false);
+        });
+    }, 0);
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+    };
+  }, [activeTab, canViewOutsideTreatments, patientId]);
+
   const [resend, setResend] = useState<{ loading: boolean; error: string; link: string }>({
     loading: false,
     error: "",
     link: "",
   });
 
-  const loadConsentDispatch = useCallback(async () => {
-    try {
-      const notifications = await notificationService.getAll();
-      const mine = (notifications ?? [])
-        .filter((n) => n.related_type === "CONSENT_DISPATCHED" && n.patient_id === patientId)
-        .sort((a, b) => String(b.created_at ?? "").localeCompare(String(a.created_at ?? "")));
-      setConsentDispatch(mine[0] ? { status: mine[0].status, at: mine[0].created_at } : null);
-    } catch {
-      setConsentDispatch(null);
-    } finally {
-      setConsentLoaded(true);
-    }
-  }, [patientId]);
+  const [docType, setDocType] = useState("KTP");
+  const [docFile, setDocFile] = useState<File | null>(null);
+  const [docUploading, setDocUploading] = useState(false);
+  const [docUploadError, setDocUploadError] = useState<string | null>(null);
+  const [docUploadMsg, setDocUploadMsg] = useState<string | null>(null);
+  const [downloadingDocId, setDownloadingDocId] = useState<string | null>(null);
 
-  useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    loadConsentDispatch();
-  }, [loadConsentDispatch]);
+  const handleUploadPatientDoc = async () => {
+    if (!docFile) {
+      setDocUploadError("Pilih berkas PDF/JPG/PNG terlebih dahulu.");
+      return;
+    }
+    setDocUploading(true);
+    setDocUploadError(null);
+    setDocUploadMsg(null);
+    try {
+      await patientService.uploadDocument(patientId, docFile, docType);
+      setDocFile(null);
+      setDocUploadMsg("Dokumen pendukung berhasil diunggah ke penyimpanan aman (MinIO/S3).");
+      await refetch();
+    } catch (e) {
+      setDocUploadError(e instanceof Error ? e.message : "Gagal mengunggah dokumen.");
+    } finally {
+      setDocUploading(false);
+    }
+  };
+
+  const handleDownloadPatientDoc = async (docId: string) => {
+    setDownloadingDocId(docId);
+    setDocUploadError(null);
+    try {
+      const res = await patientService.getDocumentDownloadUrl(patientId, docId);
+      if (res.url) {
+        window.open(res.url, "_blank", "noopener,noreferrer");
+      }
+    } catch (e) {
+      setDocUploadError(e instanceof Error ? e.message : "Gagal membuat tautan unduh.");
+    } finally {
+      setDownloadingDocId(null);
+    }
+  };
 
   const handleResendConsent = async () => {
     setResend({ loading: true, error: "", link: "" });
@@ -77,9 +133,13 @@ export function EmployeeProfile({ patientId }: { patientId: string }) {
     if (result.success) {
       setResend({ loading: false, error: "", link: result.consentLink ?? "" });
       setShowEmailPreview(true);
-      await loadConsentDispatch();
+      await refetch();
     } else {
-      setResend({ loading: false, error: result.deliveryError ?? "Permintaan consent gagal dikirim.", link: "" });
+      setResend({
+        loading: false,
+        error: result.deliveryError ?? "Permintaan consent gagal dikirim.",
+        link: "",
+      });
     }
   };
 
@@ -110,6 +170,7 @@ export function EmployeeProfile({ patientId }: { patientId: string }) {
     { id: "overview", label: "Overview" },
     { id: "identity", label: "Identity & Employment" },
     ...(canViewHealthTimeline ? [{ id: "health" as Tab, label: "Riwayat Kesehatan" }] : []),
+    ...(canViewOutsideTreatments ? [{ id: "outside" as Tab, label: "Berobat Luar" }] : []),
     { id: "consent", label: "Consent" },
     { id: "documents", label: "Documents" },
     ...(can("people.edit") ? [{ id: "activity" as Tab, label: "Activity" }] : []),
@@ -136,15 +197,11 @@ export function EmployeeProfile({ patientId }: { patientId: string }) {
                 {person.mrn} · {person.employeeNo} · {person.siteName}
               </p>
               <div className="mt-1 flex items-center gap-2">
-                {consentDispatch ? (
-                  consentDispatch.status === "FAILED" ? (
-                    <Badge variant="danger">Pengiriman consent gagal</Badge>
-                  ) : (
-                    <Badge variant="warning">Consent terkirim · menunggu keputusan</Badge>
-                  )
-                ) : consentLoaded ? (
+                {person.consent ? (
+                  <ConsentStatusBadge status={person.consent.status} />
+                ) : (
                   <Badge variant="outline">Consent belum dikirim</Badge>
-                ) : null}
+                )}
                 <EmploymentStatusBadge status={person.employmentStatus} />
               </div>
             </div>
@@ -224,30 +281,28 @@ export function EmployeeProfile({ patientId }: { patientId: string }) {
               </CardTitle>
             </CardHeader>
             <CardContent className="space-y-2">
-              {consentDispatch ? (
+              {person.consent ? (
                 <>
                   <div className="flex items-center gap-3">
-                    <Badge variant={consentDispatch.status === "FAILED" ? "danger" : "warning"}>
-                      {consentDispatch.status === "FAILED" ? "Pengiriman gagal" : "Terkirim · menunggu keputusan"}
-                    </Badge>
-                    <span className="text-sm text-muted-foreground">status pengiriman: {consentDispatch.status}</span>
+                    <ConsentStatusBadge status={person.consent.status} />
+                    <span className="text-sm text-muted-foreground">{person.consent.type}</span>
                   </div>
-                  {consentDispatch.at && (
-                    <p className="text-xs text-muted-foreground">Dikirim: {formatDateTime(consentDispatch.at)}</p>
+                  {person.consent.sentAt && (
+                    <p className="text-xs text-muted-foreground">
+                      Dikirim: {formatDateTime(person.consent.sentAt)}
+                    </p>
+                  )}
+                  {person.consent.decidedAt && (
+                    <p className="text-xs text-muted-foreground">
+                      Disetujui: {formatDateTime(person.consent.decidedAt)}
+                    </p>
                   )}
                 </>
               ) : (
                 <p className="text-sm text-muted-foreground">
-                  {consentLoaded
-                    ? "Belum ada permintaan consent yang tercatat di backend."
-                    : "Memuat status consent..."}
+                  Belum ada permintaan consent yang tercatat di backend.
                 </p>
               )}
-              {/* Kejujuran data: keputusan consent tidak diekspos API. */}
-              <p className="text-xs text-muted-foreground">
-                Keputusan consent (pending/granted/expired) belum tersedia dari API — endpoint baca consent per
-                pekerja belum ada.
-              </p>
             </CardContent>
           </Card>
 
@@ -266,6 +321,64 @@ export function EmployeeProfile({ patientId }: { patientId: string }) {
       )}
 
       {activeTab === "health" && <HealthTimeline patientId={patientId} />}
+
+      {activeTab === "outside" && canViewOutsideTreatments && (
+        <Card>
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 text-base">
+              <Stethoscope className="size-4 text-primary-600" />
+              Riwayat Berobat Luar Klinik
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-3">
+            {outsideLoading && <Skeleton className="h-24 w-full" />}
+            {!outsideLoading && outsideError && (
+              <p className="rounded-xl bg-danger-50 p-3 text-sm text-danger-700" role="alert">
+                {outsideError}
+              </p>
+            )}
+            {!outsideLoading && !outsideError && outsideRecords.length === 0 && (
+              <p className="text-sm text-muted-foreground">
+                Belum ada catatan berobat luar klinik untuk pekerja ini.
+              </p>
+            )}
+            {!outsideLoading && !outsideError && outsideRecords.length > 0 && (
+              <div className="space-y-2">
+                {outsideRecords.map((item) => (
+                  <div key={item.id} className="rounded-xl border border-border p-3 text-sm space-y-1">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-medium text-foreground">
+                        {item.provider_name ?? "Faskes Eksternal"}
+                      </span>
+                      <div className="flex items-center gap-2">
+                        {item.sick_letter_no && (
+                          <Badge variant="info">SKD: {item.sick_letter_no}</Badge>
+                        )}
+                        {item.cost_idr != null && (
+                          <Badge variant="outline">
+                            Rp {Number(item.cost_idr).toLocaleString("id-ID")}
+                          </Badge>
+                        )}
+                      </div>
+                    </div>
+                    {item.diagnosis && (
+                      <p className="text-xs text-text-secondary">Diagnosis: {item.diagnosis}</p>
+                    )}
+                    {item.therapy && (
+                      <p className="text-xs text-muted-foreground">Terapi: {item.therapy}</p>
+                    )}
+                    {item.created_at && (
+                      <p className="text-xs text-muted-foreground">
+                        Dicatat {formatDate(item.created_at)}
+                      </p>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      )}
 
       {activeTab === "identity" && (
         <Card>
@@ -372,13 +485,7 @@ export function EmployeeProfile({ patientId }: { patientId: string }) {
             <Card className="p-8 text-center">
               <ShieldCheck className="mx-auto mb-3 size-8 text-muted-foreground" />
               <p className="text-sm text-text-secondary">
-                {consentDispatch
-                  ? `Permintaan consent sudah dikirim (status pengiriman backend: ${consentDispatch.status}).`
-                  : "Belum ada permintaan consent yang tercatat di backend."}
-              </p>
-              <p className="mt-2 text-xs text-muted-foreground">
-                Rincian keputusan consent belum dapat ditampilkan: API hanya menyediakan endpoint kirim
-                (POST /consents/send) dan verifikasi publik, tanpa endpoint baca per pekerja.
+                Belum ada permintaan consent yang tercatat untuk pekerja ini.
               </p>
               <Can action="people.send-consent">
                 <Button
@@ -403,21 +510,111 @@ export function EmployeeProfile({ patientId }: { patientId: string }) {
           <CardHeader>
             <CardTitle>Dokumen Pekerja</CardTitle>
           </CardHeader>
-          <CardContent>
+          <CardContent className="space-y-4">
+            <Can action="people.upload-document">
+            <div className="rounded-xl border border-border bg-muted/40 p-4 space-y-3">
+              <p className="text-sm font-medium text-foreground">
+                Unggah Dokumen Pendukung (PDF / JPG / PNG / WEBP, maks. 10 MB)
+              </p>
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
+                <div className="w-full sm:w-48">
+                  <label
+                    htmlFor="patient-doc-type"
+                    className="mb-1 block text-xs font-medium text-muted-foreground"
+                  >
+                    Jenis Dokumen
+                  </label>
+                  <select
+                    id="patient-doc-type"
+                    value={docType}
+                    onChange={(e) => setDocType(e.target.value)}
+                    className="w-full rounded-lg border border-input bg-card px-3 py-2 text-sm text-foreground"
+                    disabled={docUploading}
+                  >
+                    <option value="KTP">KTP / Identitas</option>
+                    <option value="PASSPORT">Paspor / KITAS</option>
+                    {canViewOutsideTreatments && (
+                      <option value="MCU_EXTERNAL">Hasil MCU Eksternal</option>
+                    )}
+                    <option value="CERTIFICATE">Sertifikat Pendukung</option>
+                    <option value="SUPPORTING_DOCUMENT">Dokumen Lainnya</option>
+                  </select>
+                </div>
+                <div className="flex-1">
+                  <label
+                    htmlFor="patient-doc-file"
+                    className="mb-1 block text-xs font-medium text-muted-foreground"
+                  >
+                    Berkas
+                  </label>
+                  <input
+                    id="patient-doc-file"
+                    type="file"
+                    accept=".pdf,.jpg,.jpeg,.png,.webp"
+                    onChange={(e) => {
+                      setDocFile(e.target.files?.[0] ?? null);
+                      setDocUploadError(null);
+                    }}
+                    disabled={docUploading}
+                    data-testid="patient-doc-file-input"
+                    className="block w-full text-xs text-muted-foreground file:mr-2 file:rounded-lg file:border file:border-border file:bg-card file:px-3 file:py-1.5 file:text-xs file:font-medium"
+                  />
+                </div>
+                <Button
+                  type="button"
+                  size="sm"
+                  loading={docUploading}
+                  disabled={docUploading || !docFile}
+                  onClick={() => void handleUploadPatientDoc()}
+                  data-testid="patient-doc-upload-btn"
+                >
+                  <Upload className="size-3.5" />
+                  Unggah
+                </Button>
+              </div>
+              {docUploadError && (
+                <p className="rounded-lg bg-danger-50 p-2 text-xs text-danger-700" role="alert">
+                  {docUploadError}
+                </p>
+              )}
+              {docUploadMsg && (
+                <p className="rounded-lg bg-success-50 p-2 text-xs text-success-700" role="status">
+                  {docUploadMsg}
+                </p>
+              )}
+            </div>
+            </Can>
+
             {person.documents.length === 0 ? (
               <p className="text-sm text-muted-foreground">Belum ada dokumen.</p>
             ) : (
               <div className="space-y-2">
                 {person.documents.map((doc) => (
-                  <div key={doc.id} className="flex items-center gap-3 rounded-xl border border-border p-3">
+                  <div
+                    key={doc.id}
+                    className="flex flex-wrap items-center gap-3 rounded-xl border border-border p-3"
+                  >
                     <FileText className="size-5 shrink-0 text-muted-foreground" />
                     <div className="min-w-0 flex-1">
-                      <p className="truncate text-sm font-medium text-text-secondary">{doc.name}</p>
-                      <p className="text-xs text-muted-foreground">{doc.type} · {(doc.size / 1024).toFixed(1)} KB</p>
+                      <p className="truncate text-sm font-medium text-foreground">{doc.name}</p>
+                      <p className="text-xs text-muted-foreground">
+                        {doc.type}
+                        {doc.uploadedAt ? ` · ${formatDateTime(doc.uploadedAt)}` : ""}
+                      </p>
                     </div>
                     <Badge variant={doc.tamperCheck === "PASSED" ? "success" : "warning"}>
                       {doc.tamperCheck}
                     </Badge>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      loading={downloadingDocId === doc.id}
+                      onClick={() => void handleDownloadPatientDoc(doc.id)}
+                    >
+                      <Download className="size-3.5" />
+                      Unduh
+                    </Button>
                   </div>
                 ))}
               </div>

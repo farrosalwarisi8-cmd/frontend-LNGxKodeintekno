@@ -13,14 +13,18 @@ import { Modal } from "@/shared/components/design-system/modal";
 import { EmptyState } from "@/shared/components/design-system/empty-state";
 import { ErrorState } from "@/shared/components/design-system/error-state";
 import { Skeleton } from "@/shared/components/design-system/skeleton";
-import { formatDate } from "@/lib/format";
+import { formatDate, formatDateTime } from "@/lib/format";
 import { useStore } from "@/lib/store";
+import { useDemoMode } from "@/lib/demo-role";
 import { syncPatients, useSyncedModules } from "@/lib/remote-sync";
 import {
   daService,
-  type BackendDaTest,
   type BackendCustodyEntry,
+  type BackendCustodyVerification,
+  type BackendDaTest,
+  type DaTestType,
 } from "@/lib/services/da.service";
+import { latestDaResult } from "@/features/dna/results";
 import {
   FlaskConical,
   Plus,
@@ -29,19 +33,28 @@ import {
   AlertTriangle,
   ShieldCheck,
   Search,
+  Eye,
+  TestTube,
 } from "lucide-react";
 
 const STATUS_VARIANT: Record<string, "success" | "danger" | "warning" | "default" | "info"> = {
   REGISTERED: "warning",
   SAMPLE_COLLECTED: "info",
+  SCREENING_COMPLETED: "info",
   CONFIRMATION_PENDING: "warning",
   FINALIZED: "success",
-  CANCELLED: "danger",
 };
+
+const TEST_TYPE_OPTIONS: Array<{ value: DaTestType; label: string }> = [
+  { value: "PRE_EMPLOYMENT", label: "Pre-Employment" },
+  { value: "RANDOM_INSPECTION", label: "Random Inspection" },
+  { value: "POST_INCIDENT", label: "Post-Incident" },
+  { value: "FOR_CAUSE", label: "For Cause" },
+];
 
 const CUSTODY_ACTION_LABEL: Record<string, string> = {
   SAMPLE_COLLECTED_AND_SEALED: "Sampel dikumpulkan & disegel",
-  HANDED_TO_COURIER: "Diserahkan ke kurier",
+  HANDED_TO_COURIER: "Diserahkan ke kurir",
   RECEIVED_BY_LAB: "Diterima oleh laboratorium",
   ANALYSIS_STARTED: "Analisis dimulai",
   ANALYSIS_COMPLETED: "Analisis selesai",
@@ -60,20 +73,16 @@ function CustodyTimeline({ entries }: { entries: BackendCustodyEntry[] }) {
     <div className="space-y-0">
       {entries.map((entry, i) => (
         <div key={entry.id} className="flex gap-3">
-          {/* Vertical line + dot */}
           <div className="flex flex-col items-center">
             <div
               className={`mt-1 size-3 rounded-full border-2 ${
-                i === 0
-                  ? "border-success-500 bg-success-100"
-                  : "border-border bg-muted"
+                i === 0 ? "border-success-500 bg-success-100" : "border-border bg-muted"
               }`}
             />
             {i < entries.length - 1 && (
               <div className="w-px flex-1 border-l border-border" />
             )}
           </div>
-          {/* Content */}
           <div className="pb-3">
             <p className="text-xs font-medium text-text-secondary">
               {CUSTODY_ACTION_LABEL[entry.action] ?? entry.action}
@@ -82,7 +91,7 @@ function CustodyTimeline({ entries }: { entries: BackendCustodyEntry[] }) {
               {entry.from_party} → {entry.to_party}
             </p>
             <p className="text-xs text-muted-foreground">
-              {formatDate(entry.event_at)} ·{" "}
+              {formatDateTime(entry.event_at)} ·{" "}
               <span className="font-mono text-[10px]">
                 #{entry.signature_hash.slice(0, 12)}…
               </span>
@@ -95,6 +104,9 @@ function CustodyTimeline({ entries }: { entries: BackendCustodyEntry[] }) {
 }
 
 export default function DAPage() {
+  const { role } = useDemoMode();
+  const canIssueCertificate = role === "dokter-oh" || role === "admin";
+  const [revealedIds, setRevealedIds] = useState<Record<string, boolean>>({});
   const employees = useStore((s) => s.employees);
   const [tests, setTests] = useState<BackendDaTest[]>([]);
   const [loading, setLoading] = useState(true);
@@ -105,25 +117,30 @@ export default function DAPage() {
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
 
-  // Modul 10 — daftar pekerja (pasien) dari backend untuk pendaftaran tes
   useSyncedModules(() => syncPatients(1, 100));
 
+  // Create Test + Sample Modal
   const [showModal, setShowModal] = useState(false);
   const [formData, setFormData] = useState<{
     employeeId: string;
-    testDate: string;
-    sampleType: string;
-    result: "NEGATIVE" | "POSITIVE" | "PENDING";
-    confirmationTest: boolean;
+    testType: DaTestType;
+    registerSampleNow: boolean;
+    sampleNo: string;
+    specimenType: string;
   }>({
     employeeId: "",
-    testDate: "",
-    sampleType: "Urine",
-    result: "NEGATIVE",
-    confirmationTest: false,
+    testType: "RANDOM_INSPECTION",
+    registerSampleNow: true,
+    sampleNo: "",
+    specimenType: "URINE",
   });
 
-  // Chain of custody modal
+  // Register Sample on Existing REGISTERED Test Modal
+  const [sampleModalTest, setSampleModalTest] = useState<BackendDaTest | null>(null);
+  const [sampleForm, setSampleForm] = useState({ sampleNo: "", specimenType: "URINE" });
+  const [sampleError, setSampleError] = useState<string | null>(null);
+
+  // Chain of Custody Modal
   const [showCustodyModal, setShowCustodyModal] = useState(false);
   const [selectedTest, setSelectedTest] = useState<BackendDaTest | null>(null);
   const [custodyForm, setCustodyForm] = useState({
@@ -133,6 +150,27 @@ export default function DAPage() {
   });
   const [custodyBusy, setCustodyBusy] = useState(false);
   const [custodyError, setCustodyError] = useState<string | null>(null);
+
+  // Submit Result Modal (Screening & Confirmation)
+  const [resultModalTest, setResultModalTest] = useState<BackendDaTest | null>(null);
+  const [resultForm, setResultForm] = useState({
+    screeningResult: "NEGATIVE",
+    confirmationResult: "",
+    confirmed: false,
+  });
+  const [resultError, setResultError] = useState<string | null>(null);
+
+  // Verify Custody Integrity Modal
+  const [verifyModalOpen, setVerifyModalOpen] = useState(false);
+  const [verifyLoading, setVerifyLoading] = useState(false);
+  const [verifyError, setVerifyError] = useState<string | null>(null);
+  const [verifyResult, setVerifyResult] = useState<BackendCustodyVerification | null>(null);
+
+  // Detail Modal (GET /da/tests/:id)
+  const [detailModalOpen, setDetailModalOpen] = useState(false);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailError, setDetailError] = useState<string | null>(null);
+  const [detailTest, setDetailTest] = useState<BackendDaTest | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -157,10 +195,6 @@ export default function DAPage() {
     return () => clearTimeout(timer);
   }, [load]);
 
-  /**
-   * Pendaftaran tes D&A di backend:
-   *   POST /da/tests -> POST /da/samples (spesimen + barcode)
-   */
   const handleSubmit = async () => {
     if (!formData.employeeId) {
       setMsg("Pilih pekerja terlebih dahulu.");
@@ -169,21 +203,26 @@ export default function DAPage() {
     setBusy(true);
     setMsg(null);
     try {
-      const daTest = await daService.createTest(formData.employeeId, "RANDOM_INSPECTION");
-      await daService.createSample(
-        daTest.id,
-        `SMP-${new Date().getFullYear()}-LNG-${String(Date.now()).slice(-4)}`,
-        (formData.sampleType || "Urine").toUpperCase()
-      );
+      const daTest = await daService.createTest(formData.employeeId, formData.testType);
+      if (formData.registerSampleNow) {
+        const barcode =
+          formData.sampleNo.trim() ||
+          `SMP-${new Date().getFullYear()}-LNG-${String(Date.now()).slice(-6)}`;
+        await daService.createSample(
+          daTest.id,
+          barcode,
+          (formData.specimenType || "URINE").toUpperCase()
+        );
+      }
       setShowModal(false);
       setFormData({
         employeeId: "",
-        testDate: "",
-        sampleType: "Urine",
-        result: "NEGATIVE",
-        confirmationTest: false,
+        testType: "RANDOM_INSPECTION",
+        registerSampleNow: true,
+        sampleNo: "",
+        specimenType: "URINE",
       });
-      setMsg("Tes D&A terdaftar di backend.");
+      setMsg("Tes D&A berhasil didaftarkan di backend.");
       await load();
     } catch (e) {
       setMsg(e instanceof Error ? e.message : "Gagal mendaftarkan tes ke backend.");
@@ -192,30 +231,66 @@ export default function DAPage() {
     }
   };
 
-  /** Input hasil uji: POST /api/v1/da/tests/:id/results */
-  const handleVerify = async (testId: string) => {
-    const test = tests.find((t) => t.id === testId);
-    if (!test) return;
-    const result = test.results?.[0]?.screening_result ?? "NEGATIVE";
+  const handleRegisterSample = async () => {
+    if (!sampleModalTest) return;
+    const barcode =
+      sampleForm.sampleNo.trim() ||
+      `SMP-${new Date().getFullYear()}-LNG-${String(Date.now()).slice(-6)}`;
     setBusy(true);
-    setMsg(null);
+    setSampleError(null);
     try {
-      await daService.submitResults(
-        testId,
-        result === "NON_NEGATIVE" ? "NON_NEGATIVE" : "NEGATIVE",
-        test.results?.[0]?.confirmation_result ?? undefined,
-        test.results?.[0]?.confirmed ?? false
+      await daService.createSample(
+        sampleModalTest.id,
+        barcode,
+        sampleForm.specimenType.toUpperCase()
       );
-      setMsg("Hasil uji tersimpan di backend.");
+      setSampleModalTest(null);
+      setSampleForm({ sampleNo: "", specimenType: "URINE" });
+      setMsg(`Sampel ${barcode} berhasil didaftarkan dan genesis Chain of Custody tercatat.`);
       await load();
     } catch (e) {
-      setMsg(e instanceof Error ? e.message : "Gagal menyimpan hasil uji.");
+      setSampleError(e instanceof Error ? e.message : "Gagal mendaftarkan sampel.");
     } finally {
       setBusy(false);
     }
   };
 
-  /** Terbitkan sertifikat: POST /api/v1/da/tests/:id/certificate */
+  const openResultModal = (test: BackendDaTest) => {
+    const latest = latestDaResult(test);
+    setResultModalTest(test);
+    setResultForm({
+      screeningResult: latest?.screening_result ?? "NEGATIVE",
+      confirmationResult: latest?.confirmation_result ?? "",
+      confirmed: test.status === "CONFIRMATION_PENDING" ? true : Boolean(latest?.confirmed),
+    });
+    setResultError(null);
+  };
+
+  const handleSaveResult = async () => {
+    if (!resultModalTest) return;
+    if (!resultForm.screeningResult.trim()) {
+      setResultError("Hasil screening wajib diisi.");
+      return;
+    }
+    setBusy(true);
+    setResultError(null);
+    try {
+      await daService.submitResults(
+        resultModalTest.id,
+        resultForm.screeningResult.trim(),
+        resultForm.confirmationResult.trim() || undefined,
+        resultForm.confirmed
+      );
+      setResultModalTest(null);
+      setMsg("Hasil uji D&A tersimpan di backend.");
+      await load();
+    } catch (e) {
+      setResultError(e instanceof Error ? e.message : "Gagal menyimpan hasil uji.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleCertify = async (testId: string) => {
     setBusy(true);
     setMsg(null);
@@ -230,12 +305,11 @@ export default function DAPage() {
     }
   };
 
-  /** Tambah chain of custody entry */
   const handleAddCustody = async () => {
     if (!selectedTest) return;
     const sample = selectedTest.samples?.[0];
     if (!sample) {
-      setCustodyError("Tidak ada sample pada tes ini.");
+      setCustodyError("Tidak ada sampel pada tes ini.");
       return;
     }
     if (!custodyForm.fromParty || !custodyForm.toParty || !custodyForm.action) {
@@ -245,7 +319,12 @@ export default function DAPage() {
     setCustodyBusy(true);
     setCustodyError(null);
     try {
-      await daService.addCustody(sample.id, custodyForm.fromParty, custodyForm.toParty, custodyForm.action);
+      await daService.addCustody(
+        sample.id,
+        custodyForm.fromParty.trim(),
+        custodyForm.toParty.trim(),
+        custodyForm.action
+      );
       setShowCustodyModal(false);
       setCustodyForm({ fromParty: "", toParty: "", action: "" });
       setMsg("Chain of custody ditambahkan.");
@@ -257,16 +336,48 @@ export default function DAPage() {
     }
   };
 
+  const handleVerifyCustody = async (sampleId: string) => {
+    setVerifyModalOpen(true);
+    setVerifyLoading(true);
+    setVerifyError(null);
+    setVerifyResult(null);
+    try {
+      const res = await daService.verifyCustody(sampleId);
+      setVerifyResult(res);
+    } catch (e) {
+      setVerifyError(e instanceof Error ? e.message : "Gagal memverifikasi chain of custody.");
+    } finally {
+      setVerifyLoading(false);
+    }
+  };
+
+  const handleOpenDetail = async (testId: string) => {
+    setDetailModalOpen(true);
+    setDetailLoading(true);
+    setDetailError(null);
+    setDetailTest(null);
+    try {
+      const data = await daService.getTest(testId);
+      setDetailTest(data);
+    } catch (e) {
+      setDetailError(e instanceof Error ? e.message : "Gagal memuat detail tes D&A.");
+    } finally {
+      setDetailLoading(false);
+    }
+  };
+
   const filtered = tests.filter((t) => {
     if (!search) return true;
     const q = search.toLowerCase();
     const patientName = t.patient?.full_name ?? "";
     const mrn = t.patient?.medical_record_no ?? "";
+    const sampleNos = (t.samples ?? []).map((s) => s.sample_no ?? "").join(" ");
     return (
       patientName.toLowerCase().includes(q) ||
       mrn.toLowerCase().includes(q) ||
       t.id.toLowerCase().includes(q) ||
-      t.test_type?.toLowerCase().includes(q)
+      (t.test_type ?? "").toLowerCase().includes(q) ||
+      sampleNos.toLowerCase().includes(q)
     );
   });
 
@@ -274,9 +385,9 @@ export default function DAPage() {
     <div className="space-y-4">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
-          <h1 className="text-2xl font-semibold text-foreground">Drug & Alcohol Test</h1>
+          <h1 className="text-2xl font-semibold text-foreground">Drug &amp; Alcohol Test</h1>
           <p className="text-sm text-muted-foreground">
-            Kelola tes D&A dengan chain of custody kriptografis
+            Kelola tes D&amp;A dengan chain of custody kriptografis HMAC-SHA256
           </p>
         </div>
         <Can action="da.manage">
@@ -295,7 +406,7 @@ export default function DAPage() {
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
         <div className="w-full sm:max-w-xs">
           <Input
-            placeholder="Cari pekerja / MRN / ID tes..."
+            placeholder="Cari pekerja / MRN / barcode / ID tes..."
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             leftIcon={<Search />}
@@ -309,6 +420,7 @@ export default function DAPage() {
             { value: "", label: "Semua Status" },
             { value: "REGISTERED", label: "Registered" },
             { value: "SAMPLE_COLLECTED", label: "Sample Collected" },
+            { value: "SCREENING_COMPLETED", label: "Screening Completed" },
             { value: "CONFIRMATION_PENDING", label: "Confirmation Pending" },
             { value: "FINALIZED", label: "Finalized" },
           ]}
@@ -324,9 +436,9 @@ export default function DAPage() {
             </div>
             <div>
               <p className="text-xl font-semibold text-foreground">
-                {tests.filter((t) => t.status === "REGISTERED" || t.status === "SAMPLE_COLLECTED").length}
+                {tests.filter((t) => t.status !== "FINALIZED").length}
               </p>
-              <p className="text-xs text-muted-foreground">Pending</p>
+              <p className="text-xs text-muted-foreground">Dalam Proses</p>
             </div>
           </CardContent>
         </Card>
@@ -358,7 +470,6 @@ export default function DAPage() {
         </Card>
       </div>
 
-      {/* Loading */}
       {loading && (
         <div className="space-y-3">
           <Skeleton className="h-20 w-full" />
@@ -366,12 +477,10 @@ export default function DAPage() {
         </div>
       )}
 
-      {/* Error */}
       {!loading && error && (
         <ErrorState title="Gagal memuat data" message={error} onRetry={load} />
       )}
 
-      {/* Empty */}
       {!loading && !error && filtered.length === 0 && (
         <EmptyState
           title="Belum ada tes D&A"
@@ -380,7 +489,6 @@ export default function DAPage() {
         />
       )}
 
-      {/* Test List */}
       {!loading && !error && (
         <div className="space-y-3">
           {filtered.map((test) => {
@@ -390,12 +498,17 @@ export default function DAPage() {
             const hasCustody = custodyEntries.length > 0;
             const isFinalized = test.status === "FINALIZED";
             const hasCertificate = !!test.certificate;
-            const screeningResult = test.results?.[0]?.screening_result;
+            const latestResult = latestDaResult(test);
+            const screeningResult = latestResult?.screening_result;
+            const confirmationResult = latestResult?.confirmation_result;
+            const canSubmitResults =
+              test.status === "SAMPLE_COLLECTED" ||
+              test.status === "SCREENING_COMPLETED" ||
+              test.status === "CONFIRMATION_PENDING";
 
             return (
               <Card key={test.id} className="p-4">
                 <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
-                  {/* Left: Info */}
                   <div className="flex items-start gap-3">
                     <Avatar name={emp?.fullName ?? test.patient?.full_name ?? "?"} />
                     <div className="space-y-1">
@@ -410,24 +523,41 @@ export default function DAPage() {
                         <Badge variant={STATUS_VARIANT[test.status ?? ""] ?? "default"}>
                           {test.status}
                         </Badge>
-                        {test.test_type && (
-                          <Badge variant="info">{test.test_type}</Badge>
-                        )}
+                        {test.test_type && <Badge variant="info">{test.test_type}</Badge>}
                         {sample?.sample_no && (
                           <Badge variant="default">
                             <ShieldCheck className="mr-1 size-3" />
                             {sample.sample_no}
                           </Badge>
                         )}
-                        {screeningResult && (
+                        {(screeningResult || confirmationResult) && !revealedIds[test.id] && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setRevealedIds((prev) => ({ ...prev, [test.id]: true }))
+                            }
+                            className="inline-flex items-center gap-1 rounded-full border border-border bg-muted px-2.5 py-0.5 text-xs font-medium text-foreground hover:bg-muted/80"
+                          >
+                            <Eye className="size-3" />
+                            Tampilkan Hasil
+                          </button>
+                        )}
+                        {revealedIds[test.id] && screeningResult && (
                           <Badge
                             variant={
-                              screeningResult === "NON_NEGATIVE"
-                                ? "danger"
-                                : "success"
+                              screeningResult === "NON_NEGATIVE" ? "danger" : "success"
                             }
                           >
-                            {screeningResult}
+                            Screening: {screeningResult}
+                          </Badge>
+                        )}
+                        {revealedIds[test.id] && confirmationResult && (
+                          <Badge
+                            variant={
+                              confirmationResult === "NEGATIVE" ? "success" : "danger"
+                            }
+                          >
+                            Konfirmasi: {confirmationResult}
                           </Badge>
                         )}
                         {hasCertificate && (
@@ -440,10 +570,44 @@ export default function DAPage() {
                     </div>
                   </div>
 
-                  {/* Right: Actions */}
+                  {/* Actions */}
                   <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => handleOpenDetail(test.id)}
+                    >
+                      <Eye className="size-3.5" />
+                      Detail
+                    </Button>
                     <Can action="da.manage">
-                      {hasCustody && (
+                      {!sample && !isFinalized && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => {
+                            setSampleModalTest(test);
+                            setSampleForm({ sampleNo: "", specimenType: "URINE" });
+                            setSampleError(null);
+                          }}
+                        >
+                          <TestTube className="size-3.5" />
+                          Daftar Sampel
+                        </Button>
+                      )}
+                    </Can>
+                    {sample && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => handleVerifyCustody(sample.id)}
+                      >
+                        <ShieldCheck className="size-3.5" />
+                        Verifikasi Custody
+                      </Button>
+                    )}
+                    <Can action="da.manage">
+                      {sample && !isFinalized && (
                         <Button
                           size="sm"
                           variant="outline"
@@ -459,34 +623,33 @@ export default function DAPage() {
                       )}
                     </Can>
                     <Can action="da.manage">
-                      {test.status === "SAMPLE_COLLECTED" && (
+                      {canSubmitResults && (
                         <Button
                           size="sm"
                           variant="outline"
-                          onClick={() => handleVerify(test.id)}
+                          onClick={() => openResultModal(test)}
                           disabled={busy}
                         >
                           <CheckCircle className="size-3.5" />
-                          Input Hasil
+                          {test.status === "CONFIRMATION_PENDING"
+                            ? "Input Konfirmasi"
+                            : "Input Hasil"}
                         </Button>
                       )}
                     </Can>
-                    <Can action="da.manage">
-                      {isFinalized && !hasCertificate && (
-                        <Button
-                          size="sm"
-                          onClick={() => handleCertify(test.id)}
-                          disabled={busy}
-                        >
-                          <CheckCircle className="size-3.5" />
-                          Terbitkan Sertifikat
-                        </Button>
-                      )}
-                    </Can>
+                    {canIssueCertificate && isFinalized && !hasCertificate && (
+                      <Button
+                        size="sm"
+                        onClick={() => handleCertify(test.id)}
+                        disabled={busy}
+                      >
+                        <CheckCircle className="size-3.5" />
+                        Terbitkan Sertifikat
+                      </Button>
+                    )}
                   </div>
                 </div>
 
-                {/* Chain of Custody Timeline */}
                 {hasCustody && (
                   <div className="mt-4 rounded-xl border border-border p-3">
                     <div className="mb-2 flex items-center gap-2">
@@ -499,12 +662,12 @@ export default function DAPage() {
                   </div>
                 )}
 
-                {/* Positive result warning */}
-                {screeningResult === "NON_NEGATIVE" && (
+                {test.status === "CONFIRMATION_PENDING" && (
                   <div className="mt-3 flex items-start gap-2 rounded-xl bg-danger-50 p-3 text-sm text-danger-700">
                     <AlertTriangle className="size-4 shrink-0" />
                     <span>
-                      Hasil non-negatif — diperlukan confirmation test dan evaluasi dokter.
+                      Hasil screening non-negatif — menunggu confirmation test dari lab
+                      terakreditasi sebelum finalisasi.
                     </span>
                   </div>
                 )}
@@ -532,47 +695,48 @@ export default function DAPage() {
               label: `${e.fullName} (${e.employeeId})`,
             }))}
           />
-          <Input
-            label="Tanggal Tes"
-            type="date"
-            value={formData.testDate}
-            onChange={(e) => setFormData((f) => ({ ...f, testDate: e.target.value }))}
-          />
           <Select
-            label="Jenis Sampel"
-            value={formData.sampleType}
-            onChange={(e) => setFormData((f) => ({ ...f, sampleType: e.target.value }))}
-            options={[
-              { value: "Urine", label: "Urine" },
-              { value: "Blood", label: "Blood" },
-              { value: "Hair", label: "Hair" },
-              { value: "Saliva", label: "Saliva" },
-            ]}
-          />
-          <Select
-            label="Hasil Screening"
-            value={formData.result}
+            label="Jenis Tes D&A"
+            value={formData.testType}
             onChange={(e) =>
-              setFormData((f) => ({
-                ...f,
-                result: e.target.value as "NEGATIVE" | "POSITIVE" | "PENDING",
-              }))
+              setFormData((f) => ({ ...f, testType: e.target.value as DaTestType }))
             }
-            options={[
-              { value: "NEGATIVE", label: "Negative" },
-              { value: "POSITIVE", label: "Positive (Non-Negative)" },
-              { value: "PENDING", label: "Pending" },
-            ]}
+            options={TEST_TYPE_OPTIONS}
           />
           <label className="flex items-center gap-2 text-sm text-text-secondary">
             <input
               type="checkbox"
-              checked={formData.confirmationTest}
-              onChange={(e) => setFormData((f) => ({ ...f, confirmationTest: e.target.checked }))}
+              checked={formData.registerSampleNow}
+              onChange={(e) =>
+                setFormData((f) => ({ ...f, registerSampleNow: e.target.checked }))
+              }
               className="size-4 rounded border-input"
             />
-            Confirmation Test
+            Sekaligus daftarkan tabung spesimen (segel + genesis Chain of Custody)
           </label>
+          {formData.registerSampleNow && (
+            <>
+              <Input
+                label="Nomor Barcode Sampel (opsional — auto-generate jika kosong)"
+                value={formData.sampleNo}
+                onChange={(e) => setFormData((f) => ({ ...f, sampleNo: e.target.value }))}
+                placeholder="Contoh: SMP-2026-LNG-0001"
+              />
+              <Select
+                label="Jenis Spesimen"
+                value={formData.specimenType}
+                onChange={(e) =>
+                  setFormData((f) => ({ ...f, specimenType: e.target.value }))
+                }
+                options={[
+                  { value: "URINE", label: "Urine" },
+                  { value: "BLOOD", label: "Blood" },
+                  { value: "HAIR", label: "Hair" },
+                  { value: "SALIVA", label: "Saliva" },
+                ]}
+              />
+            </>
+          )}
           <div className="flex justify-end gap-2">
             <Button variant="ghost" onClick={() => setShowModal(false)}>
               Batal
@@ -586,15 +750,108 @@ export default function DAPage() {
         </div>
       </Modal>
 
+      {/* Register Sample Modal */}
+      <Modal
+        open={Boolean(sampleModalTest)}
+        onClose={() => setSampleModalTest(null)}
+        title="Daftarkan Sampel Spesimen"
+        description={
+          sampleModalTest
+            ? `Pekerja: ${sampleModalTest.patient?.full_name ?? sampleModalTest.patient_id}`
+            : ""
+        }
+      >
+        <div className="space-y-4">
+          <Input
+            label="Barcode Sampel (kosongkan untuk auto-generate)"
+            value={sampleForm.sampleNo}
+            onChange={(e) => setSampleForm((f) => ({ ...f, sampleNo: e.target.value }))}
+            placeholder="SMP-2026-LNG-XXXX"
+          />
+          <Select
+            label="Jenis Spesimen"
+            value={sampleForm.specimenType}
+            onChange={(e) => setSampleForm((f) => ({ ...f, specimenType: e.target.value }))}
+            options={[
+              { value: "URINE", label: "Urine" },
+              { value: "BLOOD", label: "Blood" },
+              { value: "HAIR", label: "Hair" },
+              { value: "SALIVA", label: "Saliva" },
+            ]}
+          />
+          {sampleError && <p className="text-xs text-danger-600">{sampleError}</p>}
+          <div className="flex justify-end gap-2">
+            <Button variant="ghost" onClick={() => setSampleModalTest(null)}>
+              Batal
+            </Button>
+            <Button onClick={handleRegisterSample} loading={busy}>
+              Simpan Sampel
+            </Button>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Submit Results Modal */}
+      <Modal
+        open={Boolean(resultModalTest)}
+        onClose={() => setResultModalTest(null)}
+        title="Input Hasil Uji D&A"
+        description={
+          resultModalTest
+            ? `${resultModalTest.patient?.full_name ?? "Pekerja"} · Status saat ini: ${resultModalTest.status}`
+            : ""
+        }
+      >
+        <div className="space-y-4">
+          <Select
+            label="Hasil Screening"
+            value={resultForm.screeningResult}
+            onChange={(e) =>
+              setResultForm((f) => ({ ...f, screeningResult: e.target.value }))
+            }
+            options={[
+              { value: "NEGATIVE", label: "NEGATIVE" },
+              { value: "NON_NEGATIVE", label: "NON_NEGATIVE (Perlu Konfirmasi)" },
+            ]}
+          />
+          <Input
+            label="Hasil Konfirmasi Lab Terakreditasi (opsional)"
+            value={resultForm.confirmationResult}
+            onChange={(e) =>
+              setResultForm((f) => ({ ...f, confirmationResult: e.target.value }))
+            }
+            placeholder="Contoh: NEGATIVE / POSITIVE_AMP / POSITIVE_THC"
+          />
+          <label className="flex items-center gap-2 text-sm text-text-secondary">
+            <input
+              type="checkbox"
+              checked={resultForm.confirmed}
+              onChange={(e) =>
+                setResultForm((f) => ({ ...f, confirmed: e.target.checked }))
+              }
+              className="size-4 rounded border-input"
+            />
+            Tandai sebagai sudah terkonfirmasi (memfinalisasi tes ke status FINALIZED)
+          </label>
+          {resultError && <p className="text-xs text-danger-600">{resultError}</p>}
+          <div className="flex justify-end gap-2">
+            <Button variant="ghost" onClick={() => setResultModalTest(null)}>
+              Batal
+            </Button>
+            <Button onClick={handleSaveResult} loading={busy}>
+              Simpan Hasil
+            </Button>
+          </div>
+        </div>
+      </Modal>
+
       {/* Add Custody Modal */}
       <Modal
         open={showCustodyModal}
         onClose={() => setShowCustodyModal(false)}
         title="Tambah Chain of Custody"
         description={
-          selectedTest
-            ? `Sample: ${selectedTest.samples?.[0]?.sample_no ?? "?"}`
-            : ""
+          selectedTest ? `Sample: ${selectedTest.samples?.[0]?.sample_no ?? "?"}` : ""
         }
       >
         <div className="space-y-4">
@@ -629,9 +886,8 @@ export default function DAPage() {
           <div className="flex items-start gap-2 rounded-lg bg-info-50 p-3 text-xs text-info-700">
             <ShieldCheck className="mt-0.5 size-4 shrink-0" />
             <p>
-              Setiap event dicatat dengan HMAC-SHA256 signature chain yang
-              terhubung dengan event sebelumnya. Data tidak dapat diubah setelah
-              tercatat.
+              Setiap event dicatat dengan HMAC-SHA256 signature chain yang terhubung
+              dengan event sebelumnya. Data tidak dapat diubah setelah tercatat.
             </p>
           </div>
           <div className="flex justify-end gap-2">
@@ -640,6 +896,167 @@ export default function DAPage() {
             </Button>
             <Button onClick={handleAddCustody} disabled={custodyBusy}>
               {custodyBusy ? "Menyimpan..." : "Simpan"}
+            </Button>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Verify Custody Integrity Modal */}
+      <Modal
+        open={verifyModalOpen}
+        onClose={() => setVerifyModalOpen(false)}
+        title="Verifikasi Integritas Chain of Custody"
+        size="lg"
+      >
+        <div className="space-y-4">
+          {verifyLoading && <Skeleton className="h-24 w-full" />}
+          {verifyError && (
+            <div className="rounded-xl bg-danger-50 p-3 text-sm text-danger-700">
+              {verifyError}
+            </div>
+          )}
+          {!verifyLoading && verifyResult && (
+            <>
+              <div
+                className={`rounded-xl border p-4 text-sm ${
+                  (verifyResult.isValid ?? verifyResult.valid)
+                    ? "border-success-200 bg-success-50 text-success-800"
+                    : "border-danger-200 bg-danger-50 text-danger-800"
+                }`}
+              >
+                <p className="font-semibold">
+                  {(verifyResult.isValid ?? verifyResult.valid)
+                    ? "Rantai HMAC-SHA256 Valid & Tidak Dimodifikasi"
+                    : "PERINGATAN: Integritas Chain of Custody Tidak Valid"}
+                </p>
+                <p className="mt-1 text-xs">
+                  Sampel: {verifyResult.sampleNo ?? verifyResult.sampleId ?? "—"} · Total
+                  Event: {verifyResult.totalEvents ?? 0}
+                  {verifyResult.brokenAtStep != null
+                    ? ` · Putus pada langkah #${verifyResult.brokenAtStep}`
+                    : ""}
+                </p>
+                {verifyResult.message && (
+                  <p className="mt-1 text-xs">{verifyResult.message}</p>
+                )}
+              </div>
+
+              {verifyResult.auditTrail && verifyResult.auditTrail.length > 0 && (
+                <div className="max-h-72 space-y-2 overflow-y-auto">
+                  {verifyResult.auditTrail.map((step) => (
+                    <div
+                      key={step.eventId}
+                      className="rounded-lg border border-border p-3 text-xs"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-foreground">
+                          #{step.step} · {CUSTODY_ACTION_LABEL[step.action] ?? step.action}
+                        </span>
+                        <Badge variant={step.isValid ? "success" : "danger"}>
+                          {step.isValid ? "VALID" : "INVALID"}
+                        </Badge>
+                      </div>
+                      <p className="mt-1 text-muted-foreground">
+                        {step.fromParty} → {step.toParty} · {formatDateTime(step.eventAt)}
+                      </p>
+                      <p className="mt-1 break-all font-mono text-[10px] text-muted-foreground">
+                        {step.signatureHash}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </>
+          )}
+          <div className="flex justify-end">
+            <Button variant="ghost" onClick={() => setVerifyModalOpen(false)}>
+              Tutup
+            </Button>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Detail Test Modal (GET /da/tests/:id) */}
+      <Modal
+        open={detailModalOpen}
+        onClose={() => setDetailModalOpen(false)}
+        title="Detail Tes D&A"
+        size="lg"
+      >
+        <div className="space-y-4">
+          {detailLoading && <Skeleton className="h-32 w-full" />}
+          {detailError && (
+            <div className="rounded-xl bg-danger-50 p-3 text-sm text-danger-700">
+              {detailError}
+            </div>
+          )}
+          {!detailLoading && detailTest && (
+            <div className="space-y-4 text-sm">
+              <dl className="grid gap-3 sm:grid-cols-2">
+                <div>
+                  <dt className="text-xs text-muted-foreground">ID Tes</dt>
+                  <dd className="font-mono text-xs">{detailTest.id}</dd>
+                </div>
+                <div>
+                  <dt className="text-xs text-muted-foreground">Status</dt>
+                  <dd>
+                    <Badge variant={STATUS_VARIANT[detailTest.status ?? ""] ?? "default"}>
+                      {detailTest.status}
+                    </Badge>
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-xs text-muted-foreground">Pekerja</dt>
+                  <dd className="font-medium">
+                    {detailTest.patient?.full_name ?? "—"} (
+                    {detailTest.patient?.medical_record_no ?? "—"})
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-xs text-muted-foreground">Jenis Tes</dt>
+                  <dd>{detailTest.test_type ?? "—"}</dd>
+                </div>
+                <div>
+                  <dt className="text-xs text-muted-foreground">Waktu Pengambilan</dt>
+                  <dd>{formatDateTime(detailTest.collected_at ?? "")}</dd>
+                </div>
+                <div>
+                  <dt className="text-xs text-muted-foreground">Sertifikat</dt>
+                  <dd>
+                    {detailTest.certificate
+                      ? `Terbit (${formatDateTime(detailTest.certificate.issued_at ?? "")}) · Doc: ${detailTest.certificate.document_id ?? "—"}`
+                      : "Belum diterbitkan"}
+                  </dd>
+                </div>
+              </dl>
+
+              {detailTest.results && detailTest.results.length > 0 && (
+                <div className="space-y-2">
+                  <p className="text-xs font-semibold uppercase text-muted-foreground">
+                    Riwayat Hasil Uji ({detailTest.results.length})
+                  </p>
+                  {detailTest.results.map((r) => (
+                    <div
+                      key={r.id}
+                      className="rounded-lg border border-border p-3 text-xs"
+                    >
+                      <p>
+                        Screening: <strong>{r.screening_result ?? "—"}</strong> ·
+                        Konfirmasi: <strong>{r.confirmation_result ?? "—"}</strong> ·{" "}
+                        {r.confirmed ? "Terkonfirmasi" : "Belum Dikonfirmasi"}
+                      </p>
+                      <p className="mt-1 text-muted-foreground">
+                        Diverifikasi: {formatDateTime(r.verified_at ?? "")}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+          <div className="flex justify-end">
+            <Button variant="ghost" onClick={() => setDetailModalOpen(false)}>
+              Tutup
             </Button>
           </div>
         </div>

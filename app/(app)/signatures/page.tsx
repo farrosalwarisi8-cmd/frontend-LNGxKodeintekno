@@ -36,7 +36,7 @@ import { useI18n } from "@/lib/i18n";
 
 const SIGNATURE_TYPE_LABEL: Record<string, string> = {
   CERTIFIED_PSRE: "PSrE Tersertifikasi",
-  INTERNAL_PIN: "PIN Internal",
+  INTERNAL_PIN: "TTE Internal (Non-PSrE / Sementara)",
 };
 
 export default function SignaturesPage() {
@@ -319,8 +319,19 @@ export default function SignaturesPage() {
                       </p>
                       <div className="mt-1 flex flex-wrap items-center gap-2">
                         <SignatureStatusBadge status={sig.status} animate={isPolling} />
+                        {sig.signature_type === "INTERNAL_PIN" && (
+                          <Badge variant="warning">Non-PSrE / Sementara</Badge>
+                        )}
+                        {sig.signature_type === "CERTIFIED_PSRE" && (
+                          <Badge variant="info">Tersertifikasi PSrE</Badge>
+                        )}
                         {sig.provider_code && (
                           <Badge variant="default">{sig.provider_code}</Badge>
+                        )}
+                        {sig.certificate_serial && (
+                          <span className="font-mono text-[11px] text-muted-foreground">
+                            {sig.certificate_serial}
+                          </span>
                         )}
                         {sig.signed_at && (
                           <span className="text-xs text-success-600">

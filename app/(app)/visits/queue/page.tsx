@@ -11,10 +11,14 @@ import { ErrorState } from "@/shared/components/design-system/error-state";
 import { EmptyState } from "@/shared/components/design-system/empty-state";
 import { Skeleton } from "@/shared/components/design-system/skeleton";
 import { Input } from "@/shared/components/design-system/input";
+import { Select } from "@/shared/components/design-system/select";
+import { Modal } from "@/shared/components/design-system/modal";
 import { useSavedFilters } from "@/shared/hooks/use-saved-filters";
 import { formatDate } from "@/lib/format";
 import { encounterService, type BackendQueueTicket } from "@/lib/services/encounter.service";
-import { ListOrdered, Clock, CheckCircle, PhoneCall, Search, X } from "lucide-react";
+import { syncPatients } from "@/lib/remote-sync";
+import { resolveScope } from "@/lib/services/reference.service";
+import { ListOrdered, Clock, CheckCircle, PhoneCall, Search, X, Plus } from "lucide-react";
 import { useI18n } from "@/lib/i18n";
 
 const STATUS_VARIANT: Record<string, "success" | "danger" | "warning" | "default" | "info"> = {
@@ -43,6 +47,13 @@ export default function QueuePage() {
   const [callingId, setCallingId] = useState<string | null>(null);
   const [callError, setCallError] = useState<string | null>(null);
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
+
+  const employees = useStore((s) => s.employees);
+  const [showCreateModal, setShowCreateModal] = useState(false);
+  const [newPatientId, setNewPatientId] = useState("");
+  const [newPriorityScore, setNewPriorityScore] = useState("10");
+  const [creatingTicket, setCreatingTicket] = useState(false);
+  const [createError, setCreateError] = useState<string | null>(null);
 
   const siteId = useStore((s) => s.activeSiteId);
   const scopeVersion = useStore((s) => s.scopeVersion);
@@ -89,12 +100,54 @@ export default function QueuePage() {
     setCallingId(ticketId);
     setCallError(null);
     try {
-      await encounterService.callNextTicket(counterId ?? "counter-1", ticketId);
+      const resolvedCounterId =
+        counterId ??
+        tickets.find((t) => t.counter_id)?.counter_id ??
+        tickets.find((t) => t.counter?.id)?.counter?.id;
+      if (!resolvedCounterId) {
+        setCallError("ID loket antrean tidak ditemukan pada daftar tiket. Pastikan loket aktif di site ini.");
+        return;
+      }
+      await encounterService.callNextTicket(resolvedCounterId, ticketId);
       await load();
     } catch (e) {
       setCallError(e instanceof Error ? e.message : translate("queue.callError"));
     } finally {
       setCallingId(null);
+    }
+  };
+
+  const handleOpenCreateModal = async () => {
+    setCreateError(null);
+    setShowCreateModal(true);
+    if (employees.length === 0) {
+      await syncPatients(1, 100).catch(() => undefined);
+    }
+  };
+
+  const handleCreateTicket = async () => {
+    if (!newPatientId) {
+      setCreateError("Pasien wajib dipilih.");
+      return;
+    }
+    setCreatingTicket(true);
+    setCreateError(null);
+    try {
+      const resolvedSiteId =
+        siteId ?? (await resolveScope().then((s) => s.siteId).catch(() => undefined));
+      await encounterService.createQueueTicket({
+        patientId: newPatientId,
+        siteId: resolvedSiteId,
+        priorityScore: Number(newPriorityScore) || 10,
+      });
+      setShowCreateModal(false);
+      setNewPatientId("");
+      setNewPriorityScore("10");
+      await load();
+    } catch (e) {
+      setCreateError(e instanceof Error ? e.message : "Gagal mendaftarkan tiket antrean.");
+    } finally {
+      setCreatingTicket(false);
     }
   };
 
@@ -142,6 +195,10 @@ export default function QueuePage() {
             </span>
           )}
           <Can action="visits.call-ticket">
+            <Button variant="outline" onClick={() => void handleOpenCreateModal()}>
+              <Plus className="size-4" />
+              Daftarkan Antrean
+            </Button>
             <Button
               onClick={() =>
                 nextWaiting && handleCallTicket(nextWaiting.id, nextWaiting.counter_id ?? undefined)
@@ -298,7 +355,7 @@ export default function QueuePage() {
                             ? formatDate(ticket.appointment.scheduled_at)
                             : ""}
                           {ticket.counter
-                            ? ` · ${translate("queue.counterLabel")} ${ticket.counter.name}`
+                            ? ` · ${translate("queue.counterLabel")} ${ticket.counter.counter_name ?? ticket.counter.name ?? "Loket"}`
                             : ""}
                         </p>
                       </div>
@@ -330,6 +387,46 @@ export default function QueuePage() {
             );
           })}
         </div>
+      )}
+      {showCreateModal && (
+        <Modal
+          open
+          onClose={() => setShowCreateModal(false)}
+          title="Daftarkan Tiket Antrean"
+        >
+          <div className="space-y-4">
+            <Select
+              label="Pasien"
+              placeholder="Pilih pasien"
+              value={newPatientId}
+              onChange={(e) => setNewPatientId(e.target.value)}
+              options={employees.map((e) => ({
+                value: e.id,
+                label: `${e.fullName} (${e.mrn || e.employeeId})`,
+              }))}
+            />
+            <Input
+              label="Skor Prioritas (default 10; 50=Urgent, 100=Emergency)"
+              type="number"
+              value={newPriorityScore}
+              onChange={(e) => setNewPriorityScore(e.target.value)}
+              placeholder="10"
+            />
+            {createError && (
+              <div className="rounded-xl bg-danger-50 p-3 text-sm text-danger-700">
+                {createError}
+              </div>
+            )}
+            <div className="flex justify-end gap-2">
+              <Button variant="ghost" onClick={() => setShowCreateModal(false)}>
+                Batal
+              </Button>
+              <Button onClick={handleCreateTicket} loading={creatingTicket}>
+                Daftarkan Tiket
+              </Button>
+            </div>
+          </div>
+        </Modal>
       )}
     </div>
   );

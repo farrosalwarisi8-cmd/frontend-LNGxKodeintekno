@@ -32,6 +32,13 @@ import {
   type SyncResolutionAction,
 } from "@/lib/services/sync.service";
 import {
+  DEVICE_META_KEY,
+  MASTER_DELTA_META_KEY,
+  getOfflineMeta,
+  setOfflineMeta,
+  type RegisteredDevice,
+} from "@/lib/offline/offline-db";
+import {
   flushOfflineQueue,
   getOfflineQueueSummary,
   purgeSyncedRecords,
@@ -48,8 +55,15 @@ import {
   CheckCircle,
 } from "lucide-react";
 
-/** Entity types yang diketahui (dipakai dropdown resolusi konflik). */
-const ENTITY_TYPES = ["VITAL_SIGN", "ENCOUNTER", "MCU_CYCLE", "SOAP_NOTE"];
+/** Entity types resmi backend Domain 11. */
+const ENTITY_TYPES = [
+  "VITAL_SIGN",
+  "SOAP_NOTE",
+  "CLINICAL_ENCOUNTER",
+  "PHARMACY_DISPENSE",
+  "FTW_ASSESSMENT",
+  "PATIENT",
+];
 
 const RESOLUTION_LABEL: Record<SyncResolutionAction, string> = {
   ACCEPT_SERVER: "Pakai data server",
@@ -101,9 +115,33 @@ export default function OfflineSyncPage() {
     }
   }, [deviceId]);
 
+  // Master Data Delta Pull (GET /sync/pull)
+  const [pulling, setPulling] = useState(false);
+  const [pullMsg, setPullMsg] = useState<string | null>(null);
+  const [pullError, setPullError] = useState<string | null>(null);
+  const [lastDelta, setLastDelta] = useState<{
+    syncedAt: string;
+    icd10Count: number;
+    medicationsCount: number;
+    clinicalRulesCount: number;
+  } | null>(null);
+
   const loadSummary = useCallback(async () => {
     try {
       setQueueSummary(await getOfflineQueueSummary());
+      const reg = await getOfflineMeta<RegisteredDevice>(DEVICE_META_KEY);
+      if (reg?.deviceId) {
+        setDeviceId((prev) => prev ?? reg.deviceId);
+        setFingerprint((prev) => prev ?? reg.fingerprint);
+        setSiteCode((prev) => (prev ? prev : reg.siteCode));
+      }
+      const deltaMeta = await getOfflineMeta<{
+        syncedAt: string;
+        icd10Count: number;
+        medicationsCount: number;
+        clinicalRulesCount: number;
+      }>(MASTER_DELTA_META_KEY);
+      if (deltaMeta) setLastDelta(deltaMeta);
     } catch {
       // IndexedDB tidak tersedia (mode privat ketat) — kartu antrean tetap 0.
     }
@@ -142,6 +180,14 @@ export default function OfflineSyncPage() {
         (res.deviceId as string | undefined) ??
         null;
       setDeviceId(id);
+      if (id) {
+        await setOfflineMeta(DEVICE_META_KEY, {
+          deviceId: id,
+          siteCode: siteCode.trim(),
+          fingerprint: hash,
+          registeredAt: new Date().toISOString(),
+        } satisfies RegisteredDevice).catch(() => undefined);
+      }
       setRegisterMsg(
         id ? "Perangkat terdaftar. Batch push dapat dikirim." : "Perangkat terdaftar di backend."
       );
@@ -150,6 +196,38 @@ export default function OfflineSyncPage() {
       setRegisterMsg(e instanceof Error ? e.message : "Gagal mendaftarkan perangkat.");
     } finally {
       setRegistering(false);
+    }
+  };
+
+  const handlePullDelta = async () => {
+    setPulling(true);
+    setPullMsg(null);
+    setPullError(null);
+    try {
+      const since = lastDelta?.syncedAt ?? new Date(Date.now() - 86400_000).toISOString();
+      const res = await syncService.pull(since, siteCode.trim() || undefined);
+      const syncedAt = res.syncedAt ?? new Date().toISOString();
+      const icd10 = res.delta?.icd10 ?? [];
+      const medications = res.delta?.medications ?? [];
+      const clinicalRules = res.delta?.clinicalRules ?? [];
+      const summary = {
+        syncedAt,
+        icd10Count: icd10.length,
+        medicationsCount: medications.length,
+        clinicalRulesCount: clinicalRules.length,
+      };
+      await setOfflineMeta(MASTER_DELTA_META_KEY, {
+        ...summary,
+        delta: { icd10, medications, clinicalRules },
+      }).catch(() => undefined);
+      setLastDelta(summary);
+      setPullMsg(
+        `Delta master data ditarik: ${icd10.length} ICD-10, ${medications.length} obat, ${clinicalRules.length} aturan klinis.`
+      );
+    } catch (e) {
+      setPullError(e instanceof Error ? e.message : "Gagal menarik delta master data.");
+    } finally {
+      setPulling(false);
     }
   };
 
@@ -296,10 +374,27 @@ export default function OfflineSyncPage() {
               )}
               Kirim Batch
             </Button>
+            <Button variant="outline" onClick={handlePullDelta} disabled={pulling}>
+              {pulling ? (
+                <RefreshCw className="size-4 animate-spin" />
+              ) : (
+                <DownloadCloud className="size-4" />
+              )}
+              Tarik Master Data Delta
+            </Button>
           </div>
         </div>
         {pushMsg && <p className="mt-3 text-sm text-success-600">{pushMsg}</p>}
         {pushError && <p className="mt-3 text-sm text-danger-600">{pushError}</p>}
+        {pullMsg && <p className="mt-2 text-sm text-success-600">{pullMsg}</p>}
+        {pullError && <p className="mt-2 text-sm text-danger-600">{pullError}</p>}
+        {lastDelta && (
+          <p className="mt-2 text-xs text-muted-foreground">
+            Delta tersimpan terakhir ({formatDate(lastDelta.syncedAt)}): {lastDelta.icd10Count}{" "}
+            ICD-10 · {lastDelta.medicationsCount} obat · {lastDelta.clinicalRulesCount} aturan
+            klinis.
+          </p>
+        )}
         {!deviceId && (
           <p className="mt-3 text-xs text-muted-foreground">
             Perangkat didaftarkan otomatis saat batch pertama dikirim. Site code di atas
@@ -350,16 +445,24 @@ export default function OfflineSyncPage() {
             return (
               <Card key={conflict.id} className="p-4">
                 <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
-                  <div className="space-y-1">
-                    <div className="flex items-center gap-2">
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
                       <AlertTriangle className="size-4 text-warning-600" />
                       <p className="font-medium text-foreground">{entityType}</p>
-                      <Badge variant="warning">Konflik</Badge>
+                      <Badge variant="warning">{conflict.conflict_code ?? "Konflik"}</Badge>
+                      {conflict.slaIncidentRecorded && (
+                        <Badge variant="danger">SLA Incident Tercatat</Badge>
+                      )}
                     </div>
                     <p className="text-xs text-muted-foreground">
                       Record lokal: {queue?.local_record_id ?? "—"} · tercatat{" "}
                       {formatDate(conflict.synced_at ?? "")}
                     </p>
+                    {queue?.payload !== undefined && (
+                      <pre className="mt-1 max-h-28 overflow-auto rounded-lg bg-muted p-2 font-mono text-xs text-muted-foreground">
+                        {JSON.stringify(queue.payload, null, 2)}
+                      </pre>
+                    )}
                   </div>
                   <Can action="mcu.review">
                     <Button

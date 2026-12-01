@@ -13,7 +13,13 @@ import { useCan } from "@/components/can";
 import { useStore } from "@/lib/store";
 import { formatDate, formatDateTime } from "@/lib/format";
 import { toastSuccess } from "@/lib/use-toast";
-import { appendCustodyEvent, fetchDnaTests, submitDnaResult } from "@/features/dna/api";
+import {
+  appendCustodyEvent,
+  fetchDnaTestDetail,
+  fetchDnaTests,
+  submitDnaResult,
+  verifySampleCustody,
+} from "@/features/dna/api";
 import {
   clearDnaSensitiveState,
   getDnaSensitiveState,
@@ -24,22 +30,26 @@ import {
   confirmationResultLabel,
   hasConfirmationResult,
   isConfirmed,
+  latestDaResult,
   requiresConfirmationTest,
   screeningResultLabel,
 } from "@/features/dna/results";
 import { toCustodyTimeline } from "@/features/dna/custody";
 import { DnaCertificatePreview } from "@/features/dna/components/dna-certificate-preview";
 import { PreviewFrame } from "@/features/certificates/components/preview-frame";
-import type { BackendDaTest } from "@/lib/services/da.service";
+import type {
+  BackendCustodyVerification,
+  BackendDaTest,
+} from "@/lib/services/da.service";
 import { Eye, EyeOff, FlaskConical, Info, ShieldCheck } from "lucide-react";
 
 const STATUS_OPTIONS = [
   { value: "", label: "Semua status" },
   { value: "REGISTERED", label: "Registered" },
   { value: "SAMPLE_COLLECTED", label: "Sample Collected" },
+  { value: "SCREENING_COMPLETED", label: "Screening Completed" },
   { value: "CONFIRMATION_PENDING", label: "Confirmation Pending" },
   { value: "FINALIZED", label: "Finalized" },
-  { value: "CANCELLED", label: "Cancelled" },
 ];
 
 const CUSTODY_ACTIONS = [
@@ -83,6 +93,11 @@ export function DnaWorkspace() {
   const [confirmationBusy, setConfirmationBusy] = useState(false);
   const [confirmationError, setConfirmationError] = useState<string | null>(null);
   const [previewOpen, setPreviewOpen] = useState(false);
+  const [selectedDetail, setSelectedDetail] = useState<BackendDaTest | null>(null);
+  const [verifyBusy, setVerifyBusy] = useState(false);
+  const [verifyError, setVerifyError] = useState<string | null>(null);
+  const [custodyVerification, setCustodyVerification] =
+    useState<BackendCustodyVerification | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -143,20 +158,51 @@ export function DnaWorkspace() {
     );
   }, [tests, search]);
 
-  const selected = useMemo(
-    () => filtered.find((test) => test.id === selectedId) ?? null,
-    [filtered, selectedId]
-  );
+  const selected = useMemo(() => {
+    const fromList = filtered.find((test) => test.id === selectedId) ?? null;
+    if (!fromList) return null;
+    return selectedDetail && selectedDetail.id === fromList.id
+      ? selectedDetail
+      : fromList;
+  }, [filtered, selectedId, selectedDetail]);
 
   const sample = selected?.samples?.[0] ?? null;
   const custody = useMemo(() => toCustodyTimeline(sample?.custody_chain), [sample]);
-  const result = selected?.results?.[0] ?? null;
+  const result = latestDaResult(selected);
   const needsConfirmation = requiresConfirmationTest(selected);
 
   const selectTest = (id: string) => {
     setSelectedId(id);
+    setSelectedDetail(null);
+    setCustodyVerification(null);
+    setVerifyError(null);
     setRevealed(false);
     setDnaSensitiveState({ tests, selectedTestId: id, resultsRevealed: false });
+    void fetchDnaTestDetail(id)
+      .then((detail) => {
+        if (detail && detail.id === id) {
+          setSelectedDetail(detail);
+        }
+      })
+      .catch(() => {
+        // Tetap gunakan item dari daftar jika endpoint detail tidak tersedia.
+      });
+  };
+
+  const handleVerifyCustody = async () => {
+    if (!sample) return;
+    setVerifyBusy(true);
+    setVerifyError(null);
+    try {
+      const res = await verifySampleCustody(sample.id);
+      setCustodyVerification(res);
+    } catch (e) {
+      setVerifyError(
+        e instanceof Error ? e.message : "Gagal memverifikasi integritas chain of custody."
+      );
+    } finally {
+      setVerifyBusy(false);
+    }
   };
 
   const handleReveal = () => {
@@ -186,6 +232,8 @@ export function DnaWorkspace() {
       setCustodyFrom("");
       setCustodyTo("");
       setCustodyAction("");
+      setSelectedDetail(null);
+      setCustodyVerification(null);
       toastSuccess("Kejadian custody dicatat", "Kejadian tersimpan dan tidak dapat diubah.");
       await load();
     } catch (e) {
@@ -205,6 +253,7 @@ export function DnaWorkspace() {
         confirmationResult: confirmationValue,
         confirmed: true,
       });
+      setSelectedDetail(null);
       toastSuccess("Hasil konfirmasi tersimpan", "Status confirmation test diperbarui di server.");
       await load();
     } catch (e) {
@@ -359,13 +408,52 @@ export function DnaWorkspace() {
               </Card>
 
               <Card>
-                <CardHeader>
+                <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2">
                   <CardTitle className="flex items-center gap-2">
                     <ShieldCheck className="size-4 text-primary-600" />
                     Chain of custody
                   </CardTitle>
+                  {sample && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      loading={verifyBusy}
+                      onClick={handleVerifyCustody}
+                    >
+                      <ShieldCheck className="size-3.5" />
+                      Verifikasi Integritas
+                    </Button>
+                  )}
                 </CardHeader>
                 <CardContent className="space-y-3">
+                  {verifyError && (
+                    <p className="rounded-lg bg-danger-50 p-2 text-xs text-danger-700">
+                      {verifyError}
+                    </p>
+                  )}
+                  {custodyVerification && (
+                    <div
+                      className={`rounded-xl border p-3 text-xs ${
+                        (custodyVerification.isValid ?? custodyVerification.valid)
+                          ? "border-success-200 bg-success-50 text-success-800"
+                          : "border-danger-200 bg-danger-50 text-danger-800"
+                      }`}
+                    >
+                      <p className="font-semibold">
+                        {(custodyVerification.isValid ?? custodyVerification.valid)
+                          ? "Integritas HMAC-SHA256 Terverifikasi (VALID)"
+                          : "Integritas Chain of Custody Terdeteksi Rusak (INVALID)"}
+                      </p>
+                      <p className="mt-1">
+                        Total event diperiksa: {custodyVerification.totalEvents ?? 0}
+                        {custodyVerification.brokenAtStep != null
+                          ? ` · Putus pada langkah #${custodyVerification.brokenAtStep}`
+                          : ""}
+                        {custodyVerification.message ? ` · ${custodyVerification.message}` : ""}
+                      </p>
+                    </div>
+                  )}
                   <p className="text-sm text-muted-foreground">
                     Kejadian bersifat hanya-tambah: tidak ada aksi ubah atau hapus, dan pencatatan
                     baru tidak dapat mengubah kejadian sebelumnya.

@@ -30,13 +30,13 @@ export const MCU_TYPES: MCUType[] = [
   "Periodic",
   "Return to Work",
   "Special",
+  "Offshore Clearance",
 ]
 
 export const HEALTH_STATUS_OPTIONS: HealthStatus[] = [
   "Fit to Work",
   "Fit with Restriction",
   "Temporarily Unfit",
-  "Pending Further Evaluation",
   "Unfit",
 ]
 
@@ -53,6 +53,7 @@ export const LOCATION_TYPES: Record<string, string> = {
   office: "Office",
   onshore: "Onshore",
   offshore: "Offshore",
+  remote_clinic: "Remote Clinic",
 }
 
 export const LANGUAGES = [

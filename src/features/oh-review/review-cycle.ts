@@ -70,7 +70,13 @@ const MCU_TYPE_LABELS: Record<string, string> = {
   POST_ILLNESS: "Post Illness",
 };
 
-const CLOSED_RESTRICTION_STATUSES = new Set(["CLOSED", "RESOLVED", "LIFTED", "ENDED"]);
+const CLOSED_RESTRICTION_STATUSES = new Set([
+  "CLOSED",
+  "RESOLVED",
+  "LIFTED",
+  "ENDED",
+  "REVOKED",
+]);
 
 function sliceDate(value: string | null | undefined): string | null {
   if (!value) return null;
@@ -110,7 +116,7 @@ export function toReviewCycle(cycle: BackendMcuCycle): ReviewCycle {
     medicalRecordNo: patient?.medical_record_no?.trim() ?? "",
     employeeNo: employee?.employee_no?.trim() ?? "",
     siteName: employee?.site?.name?.trim() ?? "",
-    companyName: null,
+    companyName: employee?.organization?.name?.trim() ?? null,
     mcuType: cycle.mcu_type,
     mcuTypeLabel: MCU_TYPE_LABELS[cycle.mcu_type] ?? cycle.mcu_type,
     examinationDate: sliceDate(cycle.examination_date) ?? "",

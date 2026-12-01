@@ -73,6 +73,8 @@ export default function MyProfilePage() {
   // Parameter pendaftaran dari POST /auth/mfa/setup
   const [mfaSetup, setMfaSetup] = useState<{ secret: string; otpauthUri: string; account: string } | null>(null);
   const [totpCode, setTotpCode] = useState("");
+  const [disablePassword, setDisablePassword] = useState("");
+  const [showDisableForm, setShowDisableForm] = useState(false);
 
   const startMfaSetup = async () => {
     setMfaError(null);
@@ -119,12 +121,14 @@ export default function MyProfilePage() {
     setMfaInfo(null);
     setMfaBusy(true);
     try {
-      // POST /auth/mfa/disable — nonaktifkan MFA akun
-      const res = await authService.disableMfa();
+      // POST /auth/mfa/disable — nonaktifkan MFA akun (password opsional)
+      const res = await authService.disableMfa(disablePassword.trim() || undefined);
       setMfaStatus("disabled");
       if (user) writeMfaStatus(user.id, "disabled");
       setMfaSetup(null);
       setTotpCode("");
+      setDisablePassword("");
+      setShowDisableForm(false);
       setMfaInfo(res.message);
     } catch (e) {
       setMfaError(e instanceof Error ? e.message : "Gagal menonaktifkan MFA.");
@@ -183,17 +187,20 @@ export default function MyProfilePage() {
                 {mfaSetup.secret}
               </code>
             </div>
-            <p className="text-xs text-muted-foreground">
-              Atau buka URI otpauth:{" "}
+            <div>
+              <p className="text-xs font-medium text-text-secondary">URI Authenticator (otpauth://)</p>
+              <code className="mt-1 block rounded-lg bg-muted px-2 py-1.5 text-xs break-all text-muted-foreground">
+                {mfaSetup.otpauthUri}
+              </code>
               <a
                 href={mfaSetup.otpauthUri}
-                className="font-medium text-primary-600 underline"
+                className="mt-1 inline-block text-xs font-medium text-primary-600 underline"
                 target="_blank"
                 rel="noreferrer"
               >
-                otpauth://…
+                Buka di aplikasi authenticator
               </a>
-            </p>
+            </div>
             <form
               className="flex flex-col gap-2 sm:flex-row sm:items-end"
               onSubmit={(e) => {
@@ -233,10 +240,38 @@ export default function MyProfilePage() {
           </div>
         )}
 
-        {mfaStatus === "enabled" && (
-          <Button variant="ghost" onClick={handleMfaDisable} disabled={mfaBusy}>
+        {mfaStatus === "enabled" && !showDisableForm && (
+          <Button variant="ghost" onClick={() => setShowDisableForm(true)} disabled={mfaBusy}>
             Nonaktifkan MFA
           </Button>
+        )}
+
+        {mfaStatus === "enabled" && showDisableForm && (
+          <div className="space-y-2 rounded-xl border border-border p-3">
+            <Input
+              label="Konfirmasi Password (opsional)"
+              type="password"
+              value={disablePassword}
+              onChange={(e) => setDisablePassword(e.target.value)}
+              placeholder="Masukkan password akun untuk konfirmasi"
+            />
+            <div className="flex gap-2">
+              <Button variant="danger" size="sm" onClick={handleMfaDisable} disabled={mfaBusy}>
+                {mfaBusy ? "Memproses..." : "Konfirmasi Nonaktifkan MFA"}
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => {
+                  setShowDisableForm(false);
+                  setDisablePassword("");
+                }}
+                disabled={mfaBusy}
+              >
+                Batal
+              </Button>
+            </div>
+          </div>
         )}
       </CardContent>
     </Card>

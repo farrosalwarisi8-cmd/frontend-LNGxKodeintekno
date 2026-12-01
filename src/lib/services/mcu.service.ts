@@ -31,6 +31,20 @@ export interface BackendFtwRestriction {
   supervisor?: string | null;
   controls?: string | null;
   status?: string;
+  acknowledgements?: BackendRestrictionAcknowledgement[];
+  ftw_assessment?: {
+    id?: string;
+    ftw_status?: FtwStatus;
+    mcu_cycle?: {
+      id?: string;
+      patient?: {
+        id?: string;
+        full_name?: string;
+        medical_record_no?: string;
+        employee?: { employee_no?: string };
+      };
+    };
+  };
 }
 
 export interface BackendFtwAssessment {
@@ -62,11 +76,22 @@ export interface BackendMcuCycle {
     employee?: {
       employee_no?: string;
       full_name?: string;
+      organization?: { id?: string; code?: string; name?: string };
+      org_unit?: { id?: string; code?: string; name?: string };
       site?: { id?: string; code?: string; name?: string };
+      job_task?: { id?: string; code?: string; name?: string };
     };
   };
   ftw_assessment?: BackendFtwAssessment | null;
   calculations?: Array<Record<string, unknown>>;
+  exam_results?: Array<{
+    id: string;
+    raw_value?: unknown;
+    normalized_value?: string | null;
+    interpretation?: string | null;
+    abnormal_flag?: boolean;
+    exam_type?: { id?: string; code?: string; name?: string };
+  }>;
 }
 
 /**
@@ -86,10 +111,21 @@ export interface BackendRestrictionAcknowledgement {
 
 export interface BackendExamResult {
   examTypeCode: string;
-  rawValue: string;
+  rawValue: Record<string, unknown>;
   normalizedValue?: string;
   interpretation?: string;
   abnormalFlag?: boolean;
+}
+
+export interface McuExpiryCheckReport {
+  checkedAt?: string;
+  h30Count?: number;
+  h14Count?: number;
+  h7Count?: number;
+  h0Count?: number;
+  overdueCount?: number;
+  notificationsDispatched?: number;
+  message?: string;
 }
 
 export interface BulkImportJobStatus {
@@ -148,10 +184,11 @@ export const mcuService = {
   async addExamResults(
     cycleId: string,
     results: BackendExamResult[]
-  ): Promise<BackendMcuCycle> {
-    return apiClient.post<BackendMcuCycle>(`/mcu/cycles/${cycleId}/exam-results`, {
-      results,
-    });
+  ): Promise<{ mcuCycleId: string; examResults: unknown[] }> {
+    return apiClient.post<{ mcuCycleId: string; examResults: unknown[] }>(
+      `/mcu/cycles/${cycleId}/exam-results`,
+      { results }
+    );
   },
 
   async listRestrictions(status?: string): Promise<BackendFtwRestriction[]> {
@@ -194,9 +231,19 @@ export const mcuService = {
     return apiClient.post(`/mcu/restrictions/${restrictionId}/close`);
   },
 
-  /** Enqueue impor massal siklus MCU (Excel/CSV) — asinkron di backend. */
-  async startBulkImport(): Promise<{ jobId: string; status: string; message?: string }> {
-    return apiClient.post<{ jobId: string; status: string; message?: string }>(
+  /** Impor massal siklus MCU dari berkas Excel (.xlsx) atau CSV nyata. */
+  async startBulkImport(
+    file?: File
+  ): Promise<BulkImportJobStatus & { message?: string }> {
+    if (file) {
+      const formData = new FormData();
+      formData.append("file", file);
+      return apiClient.postForm<BulkImportJobStatus & { message?: string }>(
+        "/mcu/cycles/bulk-import",
+        formData
+      );
+    }
+    return apiClient.post<BulkImportJobStatus & { message?: string }>(
       "/mcu/cycles/bulk-import"
     );
   },
@@ -209,7 +256,7 @@ export const mcuService = {
   },
 
   /** Pemeriksaan kedaluwarsa MCU manual (H-30/H-14/H-7/Overdue). */
-  async triggerExpiryCheck(): Promise<unknown> {
-    return apiClient.post("/mcu/cron/check-expirations");
+  async triggerExpiryCheck(): Promise<McuExpiryCheckReport> {
+    return apiClient.post<McuExpiryCheckReport>("/mcu/cron/check-expirations");
   },
 };

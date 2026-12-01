@@ -45,23 +45,25 @@ const STEPS = [
   { id: 5, label: "Review", icon: FileText },
 ];
 
+/** WHO Asia-Pacific BMI classification — selaras dengan ClinicalEngineService backend. */
 function calculateBMI(heightCm: number, weightKg: number): { value: number; category: string; color: string } {
   if (!heightCm || !weightKg) return { value: 0, category: "—", color: "" };
   const heightM = heightCm / 100;
-  const bmi = weightKg / (heightM * heightM);
+  const bmi = Number((weightKg / (heightM * heightM)).toFixed(2));
   if (bmi < 18.5) return { value: bmi, category: "Underweight", color: "text-info-600" };
-  if (bmi < 25) return { value: bmi, category: "Normal", color: "text-success-600" };
-  if (bmi < 30) return { value: bmi, category: "Overweight", color: "text-warning-600" };
-  return { value: bmi, category: "Obese", color: "text-danger-600" };
+  if (bmi <= 22.9) return { value: bmi, category: "Normal", color: "text-success-600" };
+  if (bmi <= 24.9) return { value: bmi, category: "Overweight", color: "text-warning-600" };
+  if (bmi <= 29.9) return { value: bmi, category: "Obesity Class 1", color: "text-danger-600" };
+  return { value: bmi, category: "Obesity Class 2", color: "text-danger-600" };
 }
 
+/** JNC-8 Blood Pressure classification — selaras dengan ClinicalEngineService backend. */
 function classifyBloodPressure(systolic: number, diastolic: number): { category: string; color: string } {
   if (!systolic || !diastolic) return { category: "—", color: "" };
-  if (systolic < 120 && diastolic < 80) return { category: "Normal", color: "text-success-600" };
-  if (systolic < 130 && diastolic < 80) return { category: "Elevated", color: "text-warning-600" };
-  if (systolic < 140 || diastolic < 90) return { category: "Hypertension Stage 1", color: "text-warning-600" };
-  if (systolic >= 140 || diastolic >= 90) return { category: "Hypertension Stage 2", color: "text-danger-600" };
-  return { category: "—", color: "" };
+  if (systolic >= 160 || diastolic >= 100) return { category: "Hypertension Stage 2", color: "text-danger-600" };
+  if (systolic >= 140 || diastolic >= 90) return { category: "Hypertension Stage 1", color: "text-danger-600" };
+  if (systolic >= 120 || diastolic >= 80) return { category: "Prehypertension", color: "text-warning-600" };
+  return { category: "Normal", color: "text-success-600" };
 }
 
 function calculateFramingham(age: number, totalChol: number, hdlChol: number, systolic: number, smoker: boolean): number {
@@ -210,18 +212,96 @@ export default function MCUNewPage() {
         return;
       }
 
-      // 2. Jalankan dynamic clinical calculation engine:
-      //    POST /api/v1/mcu/cycles/:id/calculate
-      await mcuService.calculate(cycle.id, {
-        parameters: {
+      // 2. Jalankan dynamic clinical calculation engine hanya untuk peran dokter/admin
+      //    (backend membatasi POST /mcu/cycles/:id/calculate ke DOCTOR_OH, DOCTOR_CLINIC, SYSTEM_ADMIN)
+      if (role !== "perawat") {
+        await mcuService.calculate(cycle.id, {
           weightKg: Number(weightKg),
           heightCm: Number(heightCm),
           systolicBp: Number(systolic),
           diastolicBp: Number(diastolic),
-        },
-      });
+        });
+      }
 
-      // 3. Sinkronkan daftar MCU terbaru dari backend
+      // 3. Simpan hasil pemeriksaan penunjang (lab/audiometri/spirometri/visus/pendengaran) ke DB
+      const examItems: Array<{
+        examTypeCode: string;
+        rawValue: Record<string, unknown>;
+        normalizedValue?: string;
+        interpretation?: string;
+        abnormalFlag?: boolean;
+      }> = [];
+      if (totalChol || hdlChol || ldlChol || triglycerides || hba1c) {
+        examItems.push({
+          examTypeCode: "LABORATORY",
+          rawValue: {
+            ...(totalChol ? { totalCholesterol: Number(totalChol) } : {}),
+            ...(hdlChol ? { hdlCholesterol: Number(hdlChol) } : {}),
+            ...(ldlChol ? { ldlCholesterol: Number(ldlChol) } : {}),
+            ...(triglycerides ? { triglycerides: Number(triglycerides) } : {}),
+            ...(hba1c ? { hba1c: Number(hba1c) } : {}),
+          },
+          normalizedValue: [
+            totalChol ? `Chol ${totalChol}` : null,
+            hdlChol ? `HDL ${hdlChol}` : null,
+            ldlChol ? `LDL ${ldlChol}` : null,
+            triglycerides ? `TG ${triglycerides}` : null,
+            hba1c ? `HbA1c ${hba1c}%` : null,
+          ]
+            .filter(Boolean)
+            .join(", "),
+          abnormalFlag:
+            (hba1c ? Number(hba1c) >= 6.5 : false) ||
+            (totalChol ? Number(totalChol) >= 240 : false) ||
+            (ldlChol ? Number(ldlChol) >= 160 : false),
+        });
+      }
+      if (vision.trim()) {
+        examItems.push({
+          examTypeCode: "VISION",
+          rawValue: { visualAcuity: vision.trim() },
+          normalizedValue: vision.trim(),
+          abnormalFlag: vision.trim() !== "6/6" && vision.trim().toLowerCase() !== "normal",
+        });
+      }
+      if (hearing.trim()) {
+        examItems.push({
+          examTypeCode: "HEARING",
+          rawValue: { hearingScreen: hearing.trim() },
+          normalizedValue: hearing.trim(),
+          abnormalFlag: hearing.trim().toLowerCase() !== "normal",
+        });
+      }
+      if (audiometryRight || audiometryLeft) {
+        examItems.push({
+          examTypeCode: "AUDIOMETRY",
+          rawValue: {
+            ...(audiometryRight ? { rightEarDb: Number(audiometryRight) } : {}),
+            ...(audiometryLeft ? { leftEarDb: Number(audiometryLeft) } : {}),
+          },
+          normalizedValue: `R: ${audiometryRight || "-"} dB / L: ${audiometryLeft || "-"} dB`,
+          interpretation: `Kanan: ${audioRight.category}, Kiri: ${audioLeft.category}`,
+          abnormalFlag: Number(audiometryRight) > 25 || Number(audiometryLeft) > 25,
+        });
+      }
+      if (fev1 || fvc) {
+        examItems.push({
+          examTypeCode: "SPIROMETRY",
+          rawValue: {
+            ...(fev1 ? { fev1: Number(fev1) } : {}),
+            ...(fvc ? { fvc: Number(fvc) } : {}),
+            ...(fev1Percent ? { fev1FvcRatioPercent: fev1Percent } : {}),
+          },
+          normalizedValue: `FEV1 ${fev1 || "-"} L / FVC ${fvc || "-"} L (${fev1Percent}%)`,
+          interpretation: spirometry.category,
+          abnormalFlag: fev1Percent > 0 && fev1Percent < 70,
+        });
+      }
+      if (examItems.length > 0) {
+        await mcuService.addExamResults(cycle.id, examItems);
+      }
+
+      // 4. Sinkronkan daftar MCU terbaru dari backend
       await syncMcu(1, 100);
 
       router.push(statusOnlyCreation ? "/health-status" : "/mcu");
@@ -496,7 +576,7 @@ export default function MCUNewPage() {
                 <div className="text-2xl font-semibold text-foreground">
                   {systolic && diastolic ? `${systolic}/${diastolic}` : "—"}
                 </div>
-                <Badge variant={bp.category === "Normal" ? "success" : bp.category === "Elevated" ? "warning" : "danger"}>
+                <Badge variant={bp.category === "Normal" ? "success" : bp.category === "Prehypertension" ? "warning" : "danger"}>
                   {bp.category}
                 </Badge>
               </div>

@@ -20,15 +20,19 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { ArrowLeft, ScanLine } from "lucide-react";
+import { ArrowLeft, ScanLine, Plus } from "lucide-react";
 import { Card } from "@/shared/components/design-system/card";
 import { Button } from "@/shared/components/design-system/button";
+import { Input } from "@/shared/components/design-system/input";
+import { Select } from "@/shared/components/design-system/select";
+import { Modal } from "@/shared/components/design-system/modal";
 import { EmptyState } from "@/shared/components/design-system/empty-state";
 import { ErrorState } from "@/shared/components/design-system/error-state";
 import { Skeleton } from "@/shared/components/design-system/skeleton";
 import { NativeSelect } from "@/components/ui/native-select";
 import { isLabRadiologyEnabled } from "@/lib/feature-flags";
 import { diagnosticService, type BackendRadiologyOrder } from "@/lib/services/diagnostic.service";
+import { encounterService, type BackendEncounter } from "@/lib/services/encounter.service";
 import { formatDateTime } from "@/lib/format";
 import { useRadiologyOrders } from "@/features/lab/api";
 import { LabStatusBadge } from "@/features/lab/components/lab-status-badge";
@@ -50,6 +54,47 @@ function RadiologyWorkspace() {
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
+
+  const [showCreateModal, setShowCreateModal] = useState(false);
+  const [encounters, setEncounters] = useState<BackendEncounter[]>([]);
+  const [newEncounterId, setNewEncounterId] = useState("");
+  const [newModality, setNewModality] = useState("X_RAY");
+  const [newBodyPart, setNewBodyPart] = useState("");
+  const [creating, setCreating] = useState(false);
+  const [createError, setCreateError] = useState<string | null>(null);
+
+  const openCreateModal = async () => {
+    setCreateError(null);
+    setShowCreateModal(true);
+    const res = await encounterService
+      .listEncounters({ page: 1, limit: 50 })
+      .catch(() => ({ data: [] as BackendEncounter[] }));
+    setEncounters(res.data);
+  };
+
+  const handleCreateOrder = async () => {
+    if (!newEncounterId || !newModality.trim() || !newBodyPart.trim()) {
+      setCreateError("Encounter, modalitas, dan bagian tubuh wajib diisi.");
+      return;
+    }
+    setCreating(true);
+    setCreateError(null);
+    try {
+      await diagnosticService.createRadiologyOrder({
+        encounterId: newEncounterId,
+        modality: newModality.trim(),
+        bodyPart: newBodyPart.trim(),
+      });
+      setShowCreateModal(false);
+      setNewEncounterId("");
+      setNewBodyPart("");
+      state.reload();
+    } catch (e) {
+      setCreateError(e instanceof Error ? e.message : "Gagal membuat order radiologi.");
+    } finally {
+      setCreating(false);
+    }
+  };
 
   const orders = state.data?.orders ?? [];
   const sourceError = state.data?.error ?? null;
@@ -83,11 +128,16 @@ function RadiologyWorkspace() {
 
   return (
     <div className="space-y-5">
-      <div>
-        <h1 className="text-2xl font-semibold text-foreground">Radiologi</h1>
-        <p className="text-sm text-muted-foreground">
-          Daftar order radiologi dan penyusunan laporan radiolog — terpisah dari alur analis lab
-        </p>
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-semibold text-foreground">Radiologi</h1>
+          <p className="text-sm text-muted-foreground">
+            Daftar order radiologi dan penyusunan laporan radiolog — terpisah dari alur analis lab
+          </p>
+        </div>
+        <Button type="button" onClick={() => void openCreateModal()}>
+          <Plus className="size-4" aria-hidden="true" /> Buat Order Radiologi
+        </Button>
       </div>
 
       {state.error && (
@@ -132,6 +182,9 @@ function RadiologyWorkspace() {
                         {o.modality} · {o.body_part} · {formatDateTime(o.ordered_at)}
                       </span>
                       <div className="mt-1 text-xs text-muted-foreground">
+                        {o.encounter?.patient?.full_name
+                          ? `${o.encounter.patient.full_name} (${o.encounter.patient.medical_record_no ?? "—"}) · `
+                          : ""}
                         Kunjungan {o.encounter_id ?? "—"}
                       </div>
                     </div>
@@ -184,10 +237,57 @@ function RadiologyWorkspace() {
             <RadiologyReportForm
               key={detail.id}
               order={detail}
-              onSubmitted={() => setReloadKey((k) => k + 1)}
+              onSubmitted={() => {
+                state.reload();
+                setReloadKey((k) => k + 1);
+              }}
             />
           )}
         </>
+      )}
+
+      {showCreateModal && (
+        <Modal open onClose={() => setShowCreateModal(false)} title="Buat Order Radiologi">
+          <div className="space-y-3">
+            <Select
+              label="Encounter Klinik *"
+              placeholder="— Pilih encounter —"
+              value={newEncounterId}
+              onChange={(e) => setNewEncounterId(e.target.value)}
+              options={encounters.map((enc) => ({
+                value: enc.id,
+                label: `${enc.patient?.full_name ?? "Pasien"} · ${enc.id.slice(0, 8)}`,
+              }))}
+            />
+            <Select
+              label="Modalitas *"
+              value={newModality}
+              onChange={(e) => setNewModality(e.target.value)}
+              options={[
+                { value: "X_RAY", label: "X-Ray (Rontgen)" },
+                { value: "USG", label: "USG" },
+                { value: "CT_SCAN", label: "CT Scan" },
+                { value: "MRI", label: "MRI" },
+                { value: "ECG", label: "ECG / EKG" },
+              ]}
+            />
+            <Input
+              label="Bagian Tubuh (Body Part) *"
+              value={newBodyPart}
+              onChange={(e) => setNewBodyPart(e.target.value)}
+              placeholder="Thorax PA / Abdomen"
+            />
+            {createError && <p className="text-xs text-danger-600">{createError}</p>}
+            <div className="flex justify-end gap-2 pt-2">
+              <Button variant="ghost" onClick={() => setShowCreateModal(false)}>
+                Batal
+              </Button>
+              <Button onClick={handleCreateOrder} loading={creating}>
+                Buat Order
+              </Button>
+            </div>
+          </div>
+        </Modal>
       )}
     </div>
   );

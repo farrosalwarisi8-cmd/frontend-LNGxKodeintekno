@@ -20,6 +20,7 @@ import {
 import { documentService, type BackendDocument } from "@/lib/services/document.service";
 import {
   diagnosticService,
+  extractLabResultsFromOrders,
   type BackendLabOrder,
   type BackendLabResult,
 } from "@/lib/services/diagnostic.service";
@@ -139,10 +140,8 @@ export async function fetchSupportingResults(
   let orders: BackendLabOrder[];
   let results: BackendLabResult[];
   try {
-    [orders, results] = await Promise.all([
-      diagnosticService.listLabOrders(),
-      diagnosticService.listLabOrderResults(),
-    ]);
+    orders = await diagnosticService.listLabOrders({ mcuCycleId: cycleId, limit: 100 });
+    results = extractLabResultsFromOrders(orders);
   } catch {
     return {
       results: [],

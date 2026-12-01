@@ -11,6 +11,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { Can } from "@/components/can";
+import { useDemoMode } from "@/lib/demo-role";
 import { Card, CardContent, CardHeader, CardTitle } from "@/shared/components/design-system/card";
 import { Badge } from "@/shared/components/design-system/badge";
 import { Button } from "@/shared/components/design-system/button";
@@ -71,8 +72,20 @@ function readDescription(record: OfflineRecord): string {
   return record.entityType;
 }
 
+/** Peran medis yang diizinkan MedicalFirewallGuard pada /api/v1/sync/*. */
+const MEDICAL_SYNC_ROLES = new Set([
+  "dokter-oh",
+  "dokter-klinik",
+  "perawat",
+  "apoteker",
+  "lab",
+  "admin",
+]);
+
 export default function EmergencyPage() {
   const isOnline = useOnlineStatus();
+  const { role } = useDemoMode();
+  const canSyncBackend = Boolean(role && MEDICAL_SYNC_ROLES.has(role));
   const [records, setRecords] = useState<OfflineRecord[]>([]);
   const [summary, setSummary] = useState<OfflineQueueSummary>({
     total: 0,
@@ -147,11 +160,12 @@ export default function EmergencyPage() {
       await refresh();
       setMessage({
         type: "ok",
-        text: isOnline
-          ? "Catatan tersimpan di perangkat dan sedang dikirim ke server."
-          : "Catatan tersimpan aman di perangkat (IndexedDB).",
+        text:
+          isOnline && canSyncBackend
+            ? "Catatan tersimpan di perangkat dan sedang dikirim ke server."
+            : "Catatan tersimpan aman di perangkat (IndexedDB).",
       });
-      if (isOnline) {
+      if (isOnline && canSyncBackend) {
         void flushOfflineQueue().then(() => refresh());
       }
     } catch (e) {
@@ -165,6 +179,13 @@ export default function EmergencyPage() {
   };
 
   const handleSync = async () => {
+    if (!canSyncBackend) {
+      setMessage({
+        type: "error",
+        text: "Sinkronisasi klinis ke backend (/sync/push) dibatasi oleh Medical Data Firewall untuk peran medis saja.",
+      });
+      return;
+    }
     setSyncing(true);
     setMessage(null);
     try {
@@ -307,11 +328,20 @@ export default function EmergencyPage() {
         </Card>
       </div>
 
-      {summary.pending > 0 && (
+      {summary.pending > 0 && canSyncBackend && (
         <Button onClick={handleSync} disabled={syncing || !isOnline} className="w-full">
           <RefreshCw className={`size-4 ${syncing ? "animate-spin" : ""}`} />
           {syncing ? "Mengirim…" : `Sinkronkan ${summary.pending} Catatan ke Backend`}
         </Button>
+      )}
+      {!canSyncBackend && (
+        <div
+          className="rounded-xl border border-info-200 bg-info-50 p-3 text-xs text-info-800"
+          role="status"
+        >
+          Endpoint sinkronisasi klinis (<code>/api/v1/sync/*</code>) dijaga Medical Data Firewall
+          untuk peran medis. Catatan Anda tetap tersimpan secara lokal di perangkat ini.
+        </div>
       )}
 
       <Card>
